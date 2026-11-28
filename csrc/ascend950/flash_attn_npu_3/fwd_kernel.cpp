@@ -139,7 +139,7 @@ class FAIKernel950 {
         constexpr uint32_t pageBytes = 128U * 192U * sizeof(bfloat16_t);
         const uint32_t base = keyLane ? qL1BufNum_ * pageBytes :
             pvL1AddrStart + pL1BufNum_ * 128U * 128U * sizeof(ElementP);
-        dequant.Produce<FirstStripePrepared>(resource, 128U, base + bank * pageBytes,
+        dequant.Produce<FirstStripePrepared, true>(resource, 128U, base + bank * pageBytes,
                                            (keyLane ? 7U : 9U) + bank, keyLane ? 1U : 0U);
     }
 
@@ -400,8 +400,8 @@ class FAIKernel950 {
             maskCategory == MaskCategory::MASK_SWA && qBaseTile_ == 128U && embedV_ == 192U) ||
             prefetchNativeKv || (nativePair && std::is_same_v<ElementQ, half> &&
                 maskCategory == MaskCategory::MASK_SWA && qBaseTile_ == 128U && embedV_ == 192U);
-        EpilogueRescaleO firstO(resource, ubPlan, mixedKv && !PairedHeads, packFinalOutput);
-        EpilogueRescaleO secondO(resource, secondPlan, mixedKv && !PairedHeads, packFinalOutput);
+        EpilogueRescaleO firstO(resource, ubPlan, mixedKv && !PairedHeads, packFinalOutput, ResidentPages);
+        EpilogueRescaleO secondO(resource, secondPlan, mixedKv && !PairedHeads, packFinalOutput, ResidentPages);
         fa950_mixed::KvDequant kvDequant(resource, mixedKv ? ubPlan.total : 0U);
         fa950_mixed::KvDequantBuffered halfDequant(resource, splitRowKv ? secondPlan.total : 0U);
         fa950_mixed::KvDequantWhole bufferedDequant(resource, bufferedKv ? ubPlan.total : 0U, earlyKv, twoKvOutputs);
@@ -1329,8 +1329,16 @@ class FAIKernel950 {
 #ifdef __DAV_CUBE__
                     uint32_t l1PBufId = pipelineTileSeqNow % pL1BufNum_;
                     auto ubOTmpLayoutTla = tla::MakeLayout<ElementOTmp, LayoutOTmp>(rowNumRound, embedVRound);
-                    auto ubOTmpTensorTla =
-                        tla::MakeTensor(ubOTmpTensor[ubOTmpBufId], ubOTmpLayoutTla, Arch::PositionUB{});
+                    auto pvOutput = ubOTmpTensor[ubOTmpBufId];
+                    if constexpr (ResidentPages) {
+                        // The first partial for each head is already its accumulant.
+                        // On a single-page window the normal divide path still reads LO.
+                        if (kvSTileRelIdxNow < headCount && kvSLoopCount > headCount) {
+                            const uint32_t offset = kvSTileRelIdxNow == 0U ? ubPlan.go : ubPlan.total;
+                            pvOutput = resource.ubBuf.template GetBufferByByte<ElementOTmp>(offset);
+                        }
+                    }
+                    auto ubOTmpTensorTla = tla::MakeTensor(pvOutput, ubOTmpLayoutTla, Arch::PositionUB{});
                     uint32_t softmaxReadyFlagId = l1PBufId + UB_S_OTMP_BUF_STAGES;
                     Arch::CrossCoreFlag softmaxReadyFlag(softmaxReadyFlagId);
                     Arch::CrossCoreFlag pvReadyFlag(pvReadyFlagId);
@@ -1379,7 +1387,7 @@ class FAIKernel950 {
 #ifdef __DAV_VEC__
                 if constexpr (ResidentPages) {
                     if (lateNext && !firstHeadStep && AscendC::GetSubBlockIdx() == 1U) {
-                        halfDequant.PrepareFirstStripe();
+                        halfDequant.PrepareFirstStripe<true>();
                     }
                 }
 #endif

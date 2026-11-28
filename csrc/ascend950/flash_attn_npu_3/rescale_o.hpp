@@ -92,10 +92,11 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
 
     template <class Resource>
     __aicore__ inline BlockEpilogue(Resource& resource, const fa950_plan::UbPlan& ub, bool holdOutputCredit = false,
-                                  bool packFinalOutput = false)
+                                  bool packFinalOutput = false, bool firstPvInAccumulator = false)
     {
         holdOutputCredit_ = holdOutputCredit;
         packFinalOutput_ = packFinalOutput;
+        firstPvInAccumulator_ = firstPvInAccumulator;
         otmpStages_ = ub.otmpStages;
         for (uint32_t i = 0; i < otmpStages_; ++i) {
             loUbTensor[i] = resource.ubBuf.template GetBufferByByte<ElementOTmp>(ub.lo + ub.loBytes * i);
@@ -208,9 +209,11 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         }
         if (isFirstKvSTile) {
             if (!isLastKvSTile) {
-                uint32_t totalCopyElems = rowNumCurSubCore * colStride;
-                AscendC::DataCopy(goUbTensor32, loUbTensor[ubOTmpBufId], totalCopyElems);
-                AscendC::PipeBarrier<PIPE_V>();
+                if (!firstPvInAccumulator_) {
+                    uint32_t totalCopyElems = rowNumCurSubCore * colStride;
+                    AscendC::DataCopy(goUbTensor32, loUbTensor[ubOTmpBufId], totalCopyElems);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
             } else {
                 DivFuncLastAndFirst<ElementOTmp, ColBlocks, HeadDimAligned64>(
                     goUb, loUb, glUb, rowNumCurSubCore, colNumCurSubCore, colStride, tailCols, vDequantScale_);
@@ -234,8 +237,12 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Duplicate(goUbTensor32, static_cast<ElementOTmp>(0), zeroRowCount * colStride);
         }
-        // release lo buf
-        SetCrossCoreSync<4, PIPE_V>(pvReadyFlag);
+        // The next task's first Fixpipe may target GO directly. Keep its
+        // credit until the final output DMA has finished reading that buffer.
+        const bool releaseAfterOutput = firstPvInAccumulator_ && isLastKvSTile;
+        if (!releaseAfterOutput) {
+            SetCrossCoreSync<4, PIPE_V>(pvReadyFlag);
+        }
         if (isLastKvSTile) {
             const bool directOutput = packFinal && delStartRow == 0 && delEndRow == static_cast<int32_t>(qSeqlen);
             if (!directOutput) {
@@ -292,6 +299,9 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
                     copyUbToGmO(gOTensorTlaTile, ubOTensorTla);
                 }
             }
+        }
+        if (releaseAfterOutput) {
+            SetCrossCoreSync<4, PIPE_MTE3>(pvReadyFlag);
         }
         if (!holdOutputCredit_ || isLastKvSTile) {
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
@@ -888,6 +898,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
   private:
     bool holdOutputCredit_ = false;
     bool packFinalOutput_ = false;
+    bool firstPvInAccumulator_ = false;
     uint32_t otmpStages_ = UB_OTMP_BUF_STAGES;
     float vDequantScale_ = 1.0f;
     AscendC::LocalTensor<ElementOTmp> loUbTensor[UB_OTMP_BUF_STAGES];

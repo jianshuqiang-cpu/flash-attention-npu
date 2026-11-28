@@ -119,9 +119,23 @@ private:
     friend class KvDequantBuffered;
     friend class KvDequantWhole;
     friend class PairedDecodeKv;
+    template<bool PackLast64>
+    __simd_callee__ static inline void PackLast64Columns(
+        AscendC::Reg::RegTensor<bfloat16_t>& dst, AscendC::Reg::RegTensor<bfloat16_t>& src)
+    {
+        using namespace AscendC::Reg;
+        if constexpr (PackLast64) {
+            // Each FP32-to-BF16 result is in the low half of a 32-bit lane.
+            Pack<uint16_t, uint32_t>((RegTensor<uint16_t>&)dst, (RegTensor<uint32_t>&)src);
+        } else {
+            RegTensor<bfloat16_t> odd;
+            DeInterleave(dst, odd, src, src);
+        }
+    }
+
     // Keep conversion and FP32 scaling in registers. Pair independent fragments
     // and deinterleave the even BF16 lanes before NZ stores.
-    template<uint32_t SrcStride = HEAD_DIM>
+    template<uint32_t SrcStride = HEAD_DIM, bool PackLast64 = false>
     __simd_vf__ static inline void DequantNz(__ubuf__ bfloat16_t* dst, __ubuf__ float8_e4m3_t* src,
                                             __ubuf__ float* scales, uint32_t validRows, uint32_t scaleStride, uint32_t nzRows = NZ_ROWS)
     {
@@ -136,10 +150,10 @@ private:
                                               MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
         RegTensor<float8_e4m3_t> fp8a, fp8b, fp8c;
         RegTensor<float> fa, fb, fc, scale;
-        RegTensor<bfloat16_t> ba, bb, bc, packed128, packed64, unused;
+        RegTensor<bfloat16_t> ba, bb, bc, packed128, packed64;
         RegTensor<float8_e4m3_t> fp8a_r1, fp8b_r1, fp8c_r1;
         RegTensor<float> fa_r1, fb_r1, fc_r1, scale_r1;
-        RegTensor<bfloat16_t> ba_r1, bb_r1, bc_r1, packed128_r1, packed64_r1, unused_r1;
+        RegTensor<bfloat16_t> ba_r1, bb_r1, bc_r1, packed128_r1, packed64_r1;
         // Enable both even and odd lanes for the two conversion layouts.
         MaskReg full32 = CreateMask<uint8_t, MaskPattern::ALL>();
         MaskReg mask128 = CreateMask<uint16_t, MaskPattern::ALL>();
@@ -178,8 +192,8 @@ private:
                          (RegTensor<uint16_t>&)bb, mask128);
             Or<uint16_t>((RegTensor<uint16_t>&)packed128_r1, (RegTensor<uint16_t>&)ba_r1,
                          (RegTensor<uint16_t>&)bb_r1, mask128);
-            DeInterleave(packed64, unused, bc, bc);
-            DeInterleave(packed64_r1, unused_r1, bc_r1, bc_r1);
+            PackLast64Columns<PackLast64>(packed64, bc);
+            PackLast64Columns<PackLast64>(packed64_r1, bc_r1);
             StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(
                 dst + row * 16U, packed128, nzRows, mask128);
             StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(
@@ -206,7 +220,7 @@ private:
             Cast<bfloat16_t, float, toBf16>(bc, fc, full32);
             Or<uint16_t>((RegTensor<uint16_t>&)packed128, (RegTensor<uint16_t>&)ba,
                          (RegTensor<uint16_t>&)bb, mask128);
-            DeInterleave(packed64, unused, bc, bc);
+            PackLast64Columns<PackLast64>(packed64, bc);
             StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(
                 dst + row * 16U, packed128, nzRows, mask128);
             StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(
@@ -301,13 +315,14 @@ public:
     }
 
     // The resident V tail uses the first stripe before its L1 bank is free.
+    template<bool PackLast64 = false>
     __aicore__ inline void PrepareFirstStripe()
     {
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID6);
-        ConvertStripe(0U, 0U, OUTPUT_ROWS, 0U);
+        ConvertStripe<PackLast64>(0U, 0U, OUTPUT_ROWS, 0U);
     }
 
-    template<bool FirstStripePrepared = false, class Resource>
+    template<bool FirstStripePrepared = false, bool PackLast64 = false, class Resource>
     __aicore__ inline void Produce(Resource& resource, uint32_t rows,
         uint32_t l1Offset, uint32_t flag, uint32_t kvSlot,
         uint32_t firstHalf = 0U, uint32_t endHalf = 2U)
@@ -328,7 +343,7 @@ public:
                 const uint32_t n = AscendC::Std::min(count_[slot] - start, OUTPUT_ROWS);
                 const uint32_t event = EVENT_ID6 + bank;
                 if (!FirstStripePrepared || slot != 0U || start != 0U) {
-                    ConvertStripe(slot, start, n, bank);
+                    ConvertStripe<PackLast64>(slot, start, n, bank);
                 }
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(event);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(event);
@@ -353,11 +368,13 @@ public:
         }
     }
 private:
+    template<bool PackLast64>
     __aicore__ inline void ConvertStripe(uint32_t slot, uint32_t start, uint32_t rows, uint32_t bank)
     {
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6 + bank);
         auto scales = scale_[slot][scaleOffset_[slot] + start * scaleStride_[slot]];
-        KvDequant::DequantNz(reinterpret_cast<__ubuf__ bfloat16_t*>(output_[bank].GetPhyAddr()),
+        KvDequant::DequantNz<HEAD_DIM, PackLast64>(
+            reinterpret_cast<__ubuf__ bfloat16_t*>(output_[bank].GetPhyAddr()),
             reinterpret_cast<__ubuf__ float8_e4m3_t*>(input_[slot][start * HEAD_DIM].GetPhyAddr()),
             reinterpret_cast<__ubuf__ float*>(scales.GetPhyAddr()), rows, scaleStride_[slot], OUTPUT_NZ_ROWS);
     }
