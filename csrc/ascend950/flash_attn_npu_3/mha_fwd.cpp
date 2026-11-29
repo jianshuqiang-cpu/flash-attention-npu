@@ -772,7 +772,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     auto launch_fa_infer = [pairedDecode, singleQueryWindow, residentPrefill, nativePairShape, originalPairShape, fwdArgs,
                             seqused_q_, seqused_k_, q_descale_, k_descale_, v_descale_,
                             profile = std::move(profile)]() -> int {
-        profile([&] {
+        profile(fwdArgs.stream, fwdArgs.block_dim, [&] {
             if (pairedDecode) {
                 launch_paired_decode(fwdArgs);
             } else if (singleQueryWindow) {
