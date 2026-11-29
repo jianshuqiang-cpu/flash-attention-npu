@@ -866,7 +866,7 @@ class FAIKernel950 {
                 kvcacheType == CacheMode::pagedCache && maskCategory == MaskCategory::MASK_SWA &&
                 qNBlockSize == 1U && (qSBlockSize == 128U || (prefetchNativeKv && qSBlockSize == 64U)) &&
                 qHeadStride == embed_ && strideQ <= 65535U;
-            const bool deferSecondQ = prefetchNativeKv && loadPair;
+            const bool deferSecondQ = (prefetchNativeKv || ResidentPages) && loadPair;
             if constexpr (IsDN) {
                 blockMmadQK.loadQGM(gmQTensorTlaDN, actualBlockShapeQ, qSBlockSize, qNBlockSize, qHeadStride);
             } else {
