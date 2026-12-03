@@ -112,8 +112,10 @@ inline int32_t UpdateProfilingState(uint32_t control, void* data, uint32_t lengt
         if (shapes) {
             const char* config = std::getenv("PROFILER_SAMPLECONFIG");
             const std::string_view options(config ? config : "");
-            if (options.empty() || (SampleOptionEquals(options, "\"taskTime\"", "\"l0\"") &&
-                                    SampleOptionEquals(options, "\"aicoreShape\"", "\"on\""))) {
+            // In-process Level1 profiling can start without a sample config.
+            // Use task-level reporting only for explicitly requested L0 shapes.
+            if (SampleOptionEquals(options, "\"taskTime\"", "\"l0\"") &&
+                SampleOptionEquals(options, "\"aicoreShape\"", "\"on\"")) {
                 active |= kTaskL0;
             }
             if ((command.profSwitch & PROF_MSPROFTX_MASK) != 0 ||
