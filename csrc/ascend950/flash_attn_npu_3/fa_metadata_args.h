@@ -129,7 +129,41 @@ struct FAMetadataArgs {
     uint32_t quantMode;
     uint32_t softcapActive; // 1 when the caller supplies softcap > 0 (disables the paired prefill wave)
     uint64_t packedQueryRows; // nonzero only for internal automatic prefill
-    uint64_t pageCapacity;
+    uint64_t pageCapacity; // nonzero for validated paged SWA plans
 };
+
+struct FAFlashDecodeMetadataArgs {
+    uint64_t tilingAddr;
+    uint64_t cuQAddr;
+    uint64_t usedQAddr;
+    uint64_t usedQOutAddr;
+    uint64_t usedKAddr;
+    uint64_t totalQ;
+    uint64_t pageCapacity;
+    uint64_t workspaceBytes;
+    uint32_t batch;
+    uint32_t maxQ;
+    uint32_t heads;
+    uint32_t kvHeads;
+    uint32_t dim;
+    uint32_t dimV;
+    uint32_t pageSize;
+    uint32_t planningCores;
+    uint32_t launchCores;
+    uint32_t quantMode;
+    uint32_t splits;
+    uint32_t maskType;
+    float softcap;
+};
+
+struct FAMetadataFlagsArgs {
+    uint64_t tilingAddr;
+    uint64_t flagsAddr;
+};
+
+inline int64_t ReadFAMetadataFlags(const FAInferTilingData& tiling)
+{
+    return (tiling.qL1BufNum == 2U ? 1 : 0) | (tiling.flashDecodeFlag != 0U ? 2 : 0);
+}
 
 #endif

@@ -15,6 +15,7 @@
 #include "tilingdata.h"
 #include "fwd_resource_plan.h"
 #include "fwd_tiling_policy.h"
+#include "tiling.cpp"
 #include <cstdint>
 #include <cstring>
 
@@ -84,6 +85,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     tilingData->windowSizeLeft = metaArgs->windowSizeLeft;
     tilingData->windowSizeRight = metaArgs->windowSizeRight;
 
+    const bool deviceSwa = metaArgs->quantMode == 2U && metaArgs->pageCapacity != 0 && metaArgs->packedQueryRows == 0;
     PrefillLaunchInfo *launchInfo = nullptr;
     if (metaArgs->packedQueryRows != 0) {
         launchInfo = reinterpret_cast<PrefillLaunchInfo *>(metaArgs->metaOutAddr +
@@ -95,6 +97,16 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
             AscendC::DataStoreBarrier();
             return 0;
         }
+    }
+    const auto rejectLengths = [launchInfo, deviceSwa](PrefillLengthStatus status) {
+        if (launchInfo != nullptr) {
+            launchInfo->status = status;
+        }
+        AscendC::DataStoreBarrier();
+        return deviceSwa ? static_cast<uint32_t>(status) : 0U;
+    };
+    if (deviceSwa && seqlensQ[0] != 0) {
+        return rejectLengths(PrefillLengthStatus::OutsideStorage);
     }
 
     // Match host tiling's actual maximum, including callers whose declared
@@ -111,17 +123,14 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     if (seqlensQ != nullptr)
         actualMaxQ = 0;
     for (uint32_t b = 0; b < metaArgs->batch; ++b) {
-        if (launchInfo != nullptr) {
+        if (launchInfo != nullptr || deviceSwa) {
             // Check signed lengths before the general scheduler converts to unsigned.
             if (seqlensQ[b + 1] < seqlensQ[b] || cacheSeqlens[b] < 0) {
-                launchInfo->status = PrefillLengthStatus::NegativeLength;
-                AscendC::DataStoreBarrier();
-                return 0;
+                return rejectLengths(PrefillLengthStatus::NegativeLength);
             }
-            if (static_cast<uint64_t>(cacheSeqlens[b]) > metaArgs->pageCapacity) {
-                launchInfo->status = PrefillLengthStatus::OutsideStorage;
-                AscendC::DataStoreBarrier();
-                return 0;
+            if (static_cast<uint64_t>(cacheSeqlens[b]) > metaArgs->pageCapacity ||
+                (deviceSwa && static_cast<uint32_t>(seqlensQ[b + 1] - seqlensQ[b]) > metaArgs->maxQSeqlen)) {
+                return rejectLengths(PrefillLengthStatus::OutsideStorage);
             }
         }
         const uint32_t len = seqlensQ ? readLength(seqlensQ, b, metaArgs->qCumulative) : metaArgs->maxQSeqlen;
@@ -157,7 +166,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
                             metaArgs->softcapActive == 0U && metaArgs->embeddingSize == 192U &&
                             metaArgs->embeddingSizeV == 192U;
     // The automatic path replaces the host tiler, whose policy uses the actual maximum.
-    const uint32_t policyMaxQ = launchInfo != nullptr ? actualMaxQ : metaArgs->maxQSeqlen;
+    const uint32_t policyMaxQ = (launchInfo != nullptr || deviceSwa) ? actualMaxQ : metaArgs->maxQSeqlen;
     if (oneWindowWave || (hasPairedWave && (pairedWindow || pairedFull))) {
         qBaseTile = fa950_plan::QueryTile(metaArgs->embeddingSize, metaArgs->embeddingSizeV, policyMaxQ);
     }
@@ -173,11 +182,11 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     tilingData->qBaseTile = qBaseTile;
     tilingData->kvBaseTile = metaArgs->quantMode == 1 ? 256U : BASE_KV_SIZE;
     tilingData->quantMode = metaArgs->quantMode;
-    tilingData->qkL1TileM = qBaseTile;
+    tilingData->qkL1TileM = deviceSwa ? Q_TILE_CEIL : qBaseTile;
     tilingData->qkL1TileN = 256;
     tilingData->qkL1TileKLeft = embeddingSizeAligned16;
     tilingData->qkL1TileKRight = metaArgs->quantMode == 1 ? 128U : 192U;
-    tilingData->pvL1TileM = qBaseTile;
+    tilingData->pvL1TileM = deviceSwa ? Q_TILE_CEIL : qBaseTile;
     tilingData->pvL1TileN = embeddingSizeVAligned16;
     tilingData->pvL1TileKLeft = tilingData->kvBaseTile;
     tilingData->pvL1TileKRight = tilingData->kvBaseTile;
@@ -237,6 +246,97 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         launchInfo->qBanks = tilingData->qL1BufNum;
         launchInfo->tasks = totalTaskNum;
     }
+    AscendC::DataStoreBarrier();
+    return 0;
+}
+
+__global__ __aicpu__ uint32_t ComputeFAFlashDecodeMetadata(void *args)
+{
+    const auto& md = *static_cast<const FAFlashDecodeMetadataArgs*>(args);
+    auto& tiling = *reinterpret_cast<FAInferTilingData*>(md.tilingAddr);
+    std::memset(&tiling, 0, sizeof(tiling));
+    const auto* cuQ = reinterpret_cast<const int32_t*>(md.cuQAddr);
+    const auto* usedQ = reinterpret_cast<const int32_t*>(md.usedQAddr);
+    const auto* usedK = reinterpret_cast<const int32_t*>(md.usedKAddr);
+    auto* usedQOut = reinterpret_cast<int32_t*>(md.usedQOutAddr);
+    const bool mixed = md.quantMode == 2U;
+    if (cuQ && (cuQ[0] != 0 || static_cast<uint64_t>(cuQ[md.batch]) > md.totalQ)) {
+        AscendC::DataStoreBarrier();
+        return 1;
+    }
+    try {
+        std::vector<int32_t> queryLengths;
+        const int32_t* tilingQ = cuQ;
+        if (usedQ) {
+            queryLengths.resize(md.batch + 1U);
+            tilingQ = queryLengths.data();
+        } else if (!cuQ) {
+            queryLengths.assign(md.batch, static_cast<int32_t>(md.maxQ));
+            tilingQ = queryLengths.data();
+        }
+        uint32_t maxQ = 0;
+        uint32_t maxK = 0;
+        uint32_t maxActiveK = 0;
+        bool fdShapes = true;
+        for (uint32_t b = 0; b < md.batch; ++b) {
+            const int64_t region = cuQ ? int64_t(cuQ[b + 1U]) - cuQ[b] : md.maxQ;
+            const int64_t q = usedQ ? usedQ[b] : region;
+            const int32_t k = usedK[b];
+            if (q < 0 || q > region || q > md.maxQ || k < 0 || static_cast<uint64_t>(k) > md.pageCapacity) {
+                AscendC::DataStoreBarrier();
+                return 1;
+            }
+            if (usedQ) {
+                usedQOut[b] = static_cast<int32_t>(q);
+                queryLengths[b + 1U] = queryLengths[b] + static_cast<int32_t>(q);
+            }
+            maxQ = std::max(maxQ, static_cast<uint32_t>(q));
+            maxK = std::max(maxK, static_cast<uint32_t>(k));
+            if (q > 0) {
+                maxActiveK = std::max(maxActiveK, static_cast<uint32_t>(k));
+            } else if (!mixed || !cuQ || usedQ) {
+                fdShapes = false;
+            }
+        }
+        optiling::FAInferContext context;
+        context.numHeads = md.heads;
+        context.kvHeads = md.kvHeads;
+        context.embeddingSize = md.dim;
+        context.embeddingSizeV = md.dimV;
+        context.batch = md.batch;
+        context.blockSize = md.pageSize;
+        context.maxQSeqlen = maxQ;
+        context.maxKvSeqlen = maxK;
+        context.qSeqlenList = tilingQ;
+        context.kvSeqlenList = usedK;
+        context.layout = cuQ ? FwdLayout::TND : FwdLayout::BSND;
+        context.maskType = static_cast<optiling::MaskType>(md.maskType);
+        context.mixedKvStorage = mixed;
+        context.softcapValue = md.softcap;
+        context.numSplits = md.splits;
+        context.flashDecodeFlag = md.splits != 1U && fdShapes && maxActiveK >= optiling::FD_MIN_KV_SEQLEN;
+        optiling::FAInferTiling tiler(context);
+        tiler.SetCoreNum(md.planningCores);
+        tiler.DoTiling(tiling);
+        if (tiling.flashDecodeFlag != 0U &&
+            (tiling.fdActiveCoreNum > md.launchCores ||
+             (tiling.fdCombineTaskNum != 0U && tiling.workSpaceSize > md.workspaceBytes))) {
+            AscendC::DataStoreBarrier();
+            return 2;
+        }
+    } catch (...) {
+        AscendC::DataStoreBarrier();
+        return 2;
+    }
+    AscendC::DataStoreBarrier();
+    return 0;
+}
+
+__global__ __aicpu__ uint32_t ComputeFAMetadataFlags(void *args)
+{
+    const auto& md = *static_cast<const FAMetadataFlagsArgs*>(args);
+    const auto& tiling = *reinterpret_cast<const FAInferTilingData*>(md.tilingAddr);
+    *reinterpret_cast<int64_t*>(md.flagsAddr) = ReadFAMetadataFlags(tiling);
     AscendC::DataStoreBarrier();
     return 0;
 }

@@ -479,6 +479,7 @@ class BishengBuildExt(build_ext):
             "fused_task.h",
             "fwd_resource_plan.h",
             "fwd_tiling_policy.h",
+            "tiling.cpp",
         ):
             header = os.path.join(src_dir, name)
             if os.path.exists(header):

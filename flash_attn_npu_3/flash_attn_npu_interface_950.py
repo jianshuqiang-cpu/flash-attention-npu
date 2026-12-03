@@ -287,6 +287,7 @@ def _flash_attn_forward_impl(
         fd_workspace_bytes,
         mixed_launch,
         profile_kvcache,
+        device_fd=getattr(scheduler_metadata, "_device_fd_key", None) is not None,
     )
 
     if out_accum is None:
@@ -612,6 +613,11 @@ def _get_scheduler_metadata_fake(
     )
 
 
+# A zero core count marks device-planned SWA. The last field can carry the
+# validated KV capacity for a Q1 launch that bypasses the device dispatcher.
+_DEVICE_SWA_LAUNCH = (0, -1, 0, 0)
+
+
 def _mixed_metadata_key(batch, max_q, heads, kv_heads, packed, causal, window, softcap, splits, capacity):
     # A finite left window that spans the cache selects the full attention kernel.
     left, right = window
@@ -636,6 +642,14 @@ def copy_scheduler_metadata_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tens
     on another stream, first wait for its preparation to complete. A change of
     kernel, core count, or workspace requires a separately captured graph.
     """
+    device_key = getattr(src, "_device_fd_key", None)
+    dst_device_key = getattr(dst, "_device_fd_key", None)
+    if device_key is not None or dst_device_key is not None:
+        if device_key != dst_device_key or src.device != dst.device or src.shape != dst.shape:
+            raise ValueError("source and destination must have the same device FlashDecode configuration")
+        if src._device_fd_used_q is not None:
+            dst._device_fd_used_q.copy_(src._device_fd_used_q)
+        return dst.copy_(src)
     key = getattr(src, "_mixed_key", None)
     if key is None or key != getattr(dst, "_mixed_key", None) or src.device != dst.device:
         raise ValueError("source and destination must be mixed KV metadata for the same device and configuration")
@@ -667,6 +681,7 @@ def get_scheduler_metadata(
     sm_margin=0,  # Can be tuned if some SMs are used for communication
     *,
     out=None,
+    plan_on_device=False,
 ):
     """Precompute scheduler metadata (tiling + kvCum) on Ascend 950.
 
@@ -681,6 +696,14 @@ def get_scheduler_metadata(
     tiler, including automatic FlashDecode and paired prefill. Scale values
     are launch inputs; the presence of softcap affects the plan.
 
+    Set plan_on_device=True for mixed paged FP8 SWA with packed Q, no
+    softcap, and num_splits in (0, 1). The AICPU reads both length tensors
+    on NPU and the main kernel selects its pipeline from the resulting plan.
+    A fixed B1/Q1, 16:1 single-query window can launch the original
+    one-core kernel directly. Refresh it with the same planned page capacity.
+    Plan and forward must use the same length values. Refresh with out=md
+    on the replay stream when lengths change. Prepare outside graph capture.
+
     For FlashDecode, prepare for the new lengths before replay. Pass out=md
     to update a plan in place on the replay stream. If its kernel, core count
     or workspace requirement changes, this raises before overwriting md:
@@ -689,6 +712,8 @@ def get_scheduler_metadata(
     updates the captured buffer directly on device. A SWA plan may
     reuse live KV lengths while its query task schedule remains valid.
     """
+    if getattr(out, "_device_fd_key", None) is not None:
+        raise ValueError("refresh device FlashDecode metadata with prepare_fd_metadata")
     cache_seqlens = _maybe_contiguous(cache_seqlens)
     cu_seqlens_q = _maybe_contiguous(cu_seqlens_q)
     if headdim_v is None:
@@ -725,20 +750,33 @@ def get_scheduler_metadata(
         if out is not None and (out.device != cache_seqlens.device or
                                 getattr(out, "_mixed_key", None) != key):
             raise ValueError("out must be mixed KV metadata for the same configuration")
-        host_plan, launch = flash_attn_npu_3_950.prepare_mixed_tiling(
-            cache_seqlens, cu_seqlens_q, batch_size, max_seqlen_q, capacity,
-            num_heads_q, num_heads_kv, causal, *window_size, has_softcap, num_splits,
-        )
+        if plan_on_device:
+            plan = flash_attn_npu_3_950.get_scheduler_metadata(
+                batch_size, max_seqlen_q, num_heads_q, num_heads_kv, headdim, headdim_v,
+                cache_seqlens, None, None, page_size, causal, has_softcap, num_splits, capacity,
+                *window_size, quant_mode, cu_seqlens_q, qkv_dtype, device_mixed_swa=True,
+            )
+            if batch_size == 1 and max_seqlen_q == 1 and num_heads_q == 16 and num_heads_kv == 1:
+                launch = (*_DEVICE_SWA_LAUNCH[:3], capacity)
+            else:
+                launch = _DEVICE_SWA_LAUNCH
+        else:
+            plan, launch = flash_attn_npu_3_950.prepare_mixed_tiling(
+                cache_seqlens, cu_seqlens_q, batch_size, max_seqlen_q, capacity,
+                num_heads_q, num_heads_kv, causal, *window_size, has_softcap, num_splits,
+            )
         if out is None:
-            md = host_plan.to(cache_seqlens.device)
+            md = plan if plan_on_device else plan.to(cache_seqlens.device)
             md._mixed_key = key
             md._mixed_launch = tuple(launch)
-            md.paired_prefill = bool(launch[2])
+            md.paired_prefill = None if plan_on_device else bool(launch[2])
             md.flash_decode = launch[1] >= 0
             md.fd_active_cores = launch[0] if md.flash_decode else 0
             md.fd_workspace_bytes = max(launch[1], 0)
             return md
-        return _copy_mixed_tiling_(out, host_plan, tuple(launch))
+        return _copy_mixed_tiling_(out, plan, tuple(launch))
+    if plan_on_device:
+        raise ValueError("plan_on_device requires mixed BF16 Q and FP8 KV")
     if out is not None:
         raise ValueError("out is supported for mixed KV metadata only")
     scheduler_metadata = _get_scheduler_metadata_op(
@@ -802,6 +840,10 @@ def flash_attn_with_kvcache_lean(
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)
     layout = _LAYOUT_TND if cu_seqlens_q is not None else _LAYOUT_BSND
+    device_fd = getattr(scheduler_metadata, "_device_fd_key", None) is not None
+    used_q = _device_fd_used_q(
+        scheduler_metadata, q, k_cache, v_cache, page_table, layout, max_seqlen_q, causal, window_size, softcap, 0
+    ) if device_fd else None
     out, lse, *_ = flash_attn_npu_3_950.fwd(
         q,
         k_cache,
@@ -813,7 +855,7 @@ def flash_attn_with_kvcache_lean(
         cu_seqlens_q,
         None,
         None,
-        None,
+        used_q,
         cache_seqlens,
         max_seqlen_q,
         None,
@@ -844,10 +886,27 @@ def flash_attn_with_kvcache_lean(
         getattr(scheduler_metadata, "fd_workspace_bytes", None),
         getattr(scheduler_metadata, "_mixed_launch", None),
         profile_kvcache=True,
+        device_fd=device_fd,
     )
     if return_softmax_lse:
         return out, lse
     return out
+
+
+def _fd_device_key(q, k, v, page_table, layout, max_q, causal, window, softcap, splits, used_q):
+    return (tuple(q.shape), tuple(k.shape), tuple(v.shape), tuple(page_table.shape),
+            q.dtype, k.dtype, v.dtype, layout, max_q, causal, tuple(window), softcap > 0, splits,
+            used_q is not None)
+
+
+def _device_fd_used_q(md, q, k, v, page_table, layout, max_q, causal, window, softcap, splits):
+    used_q = md._device_fd_used_q
+    if page_table is None or md._device_fd_key != _fd_device_key(
+        q, k, v, page_table, layout, max_q if layout == _LAYOUT_TND else q.shape[1],
+        causal, window, softcap, splits, used_q,
+    ):
+        raise ValueError("provide device FlashDecode metadata prepared for this configuration")
+    return used_q
 
 
 def prepare_fd_metadata(
@@ -867,6 +926,8 @@ def prepare_fd_metadata(
     return_softmax_lse: bool = True,
     layout: Optional[int] = None,
     num_splits: int = 0,
+    *,
+    plan_on_device: bool = False,
 ):
     """Make a scheduler_metadata usable for FlashDecode shapes inside NPUGraph.
 
@@ -881,6 +942,12 @@ def prepare_fd_metadata(
     FlashDecode pipeline inside eager execution and NPUGraph replay. The
     metadata snapshot stays tied to the ``cache_seqlens`` values used here:
     regenerate both when the KV lengths change.
+
+    Set plan_on_device=True for paged full/causal short Q with a declared
+    max_seqlen_q in [1, 16]. The AICPU overwrites the supplied NPU byte buffer.
+    Use this mode to refresh the same buffer on the replay stream when device
+    lengths change. If supplied, seqused_q is copied into a device buffer owned
+    by the plan, and forward uses those used lengths.
     """
     if scheduler_metadata is None:
         raise ValueError("prepare_fd_metadata requires scheduler_metadata")
@@ -891,11 +958,43 @@ def prepare_fd_metadata(
     seqused_q = _maybe_contiguous(seqused_q)
     cache_seqlens = _maybe_contiguous(cache_seqlens)
     mixed_plan = getattr(scheduler_metadata, "_mixed_key", None)
+    launch = getattr(scheduler_metadata, "_mixed_launch", None)
+    if launch and launch[0] == 0:
+        raise ValueError("prepare_fd_metadata requires a host-planned metadata buffer")
     if max_seqlen_q is None:
         if mixed_plan is not None and layout == _LAYOUT_TND:
             max_seqlen_q = mixed_plan[1]
         else:
             max_seqlen_q = q.shape[2] if layout == _LAYOUT_BNSD else q.shape[1]
+    device_key = getattr(scheduler_metadata, "_device_fd_key", None)
+    if plan_on_device or device_key is not None:
+        if page_table is None or layout != (_LAYOUT_TND if cu_seqlens_q is not None else _LAYOUT_BSND):
+            raise ValueError("device FlashDecode requires paged TND or BSND")
+        key = _fd_device_key(q, k, v, page_table, layout, max_seqlen_q, causal, window_size,
+                             softcap, num_splits, seqused_q)
+        if device_key is not None and key != device_key:
+            raise ValueError("device FlashDecode refresh requires the same configuration")
+        used_q_out = getattr(scheduler_metadata, "_device_fd_used_q", None)
+        if seqused_q is not None and used_q_out is None:
+            used_q_out = torch.empty_like(seqused_q)
+        cores, workspace = flash_attn_npu_3_950.prepare_fd_metadata_on_device(
+            scheduler_metadata, q, k, v, page_table, cu_seqlens_q, seqused_q, used_q_out,
+            cache_seqlens, max_seqlen_q, causal, *window_size, softcap, num_splits,
+        )
+        scheduler_metadata._device_fd_key = key
+        scheduler_metadata._device_fd_used_q = used_q_out
+        scheduler_metadata.fd_active_cores = cores
+        scheduler_metadata.fd_workspace_bytes = workspace
+        scheduler_metadata.flash_decode = None
+        if k.dtype == torch.float8_e4m3fn:
+            capacity = page_table.shape[1] * k.shape[1]
+            scheduler_metadata._mixed_key = _mixed_metadata_key(
+                cache_seqlens.numel(), max_seqlen_q, q.shape[-2], k.shape[2], cu_seqlens_q is not None,
+                causal, window_size, softcap > 0, num_splits, capacity,
+            )
+            scheduler_metadata._mixed_launch = (cores, workspace, 0, 0)
+            scheduler_metadata.paired_prefill = False
+        return scheduler_metadata
     if mixed_plan is not None:
         if page_table is None or q.dtype != torch.bfloat16 or k.dtype != torch.float8_e4m3fn or v.dtype != k.dtype:
             raise ValueError("mixed KV metadata requires a BF16 query and paged FP8 KV")
@@ -1600,6 +1699,10 @@ def flash_attn_with_kvcache(
             has_softcap=softcap > 0.0,
             num_splits=num_splits,
         )
+    used_q = None
+    if getattr(scheduler_metadata, "_device_fd_key", None) is not None:
+        used_q = _device_fd_used_q(scheduler_metadata, q, k_cache, v_cache, page_table, layout, max_seqlen_q,
+                                   causal, window_size, softcap, num_splits)
     mixed_launch = None
     if scheduler_metadata is not None and (mixed_kv or hasattr(scheduler_metadata, "_mixed_key")):
         if not mixed_kv or page_table is None:
@@ -1652,7 +1755,7 @@ def flash_attn_with_kvcache(
         cu_seqlens_q,
         None,  # cu_seqlens_k
         cu_seqlens_k_new,
-        None,  # seqused_q
+        used_q,
         cache_seqlens,  # seqused_k — required by the 950 wrapper
         max_seqlen_q,
         None,  # max_seqlen_k
