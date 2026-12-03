@@ -382,7 +382,7 @@ class BishengBuildExt(build_ext):
             "-lplatform",
         ]
         if ext_name == "flash_attn_npu_3_950":
-            link_flags.append("-lprofapi")
+            link_flags.extend(["-lprofapi", "-lmsprofiler", "-Wl,--wrap=aclrtLaunchKernelWithConfig"])
 
         # NOTE: ccache is intentionally NOT supported. bisheng requires `-x asc`
         # to enter ASC/device-compile mode (without it, kernel_operator.h and the
@@ -479,6 +479,7 @@ class BishengBuildExt(build_ext):
             "fused_task.h",
             "fwd_resource_plan.h",
             "fwd_tiling_policy.h",
+            "tiling.cpp",
         ):
             header = os.path.join(src_dir, name)
             if os.path.exists(header):

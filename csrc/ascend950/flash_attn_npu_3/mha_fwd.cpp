@@ -160,7 +160,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         std::optional<bool> pack_gqa_, int64_t sm_margin, bool return_softmax_lse, int64_t layout,
         std::optional<bool> paired_prefill_, std::optional<int64_t> fd_active_cores_,
         std::optional<int64_t> fd_workspace_bytes_,
-        std::optional<std::array<int64_t, 4>> mixed_launch_, bool profile_kvcache)
+        std::optional<std::array<int64_t, 4>> mixed_launch_, bool profile_kvcache, bool device_fd)
 {
     // ============================================================
     // 0. Device guard + stream + AIC core count
@@ -377,6 +377,14 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
 
     TORCH_CHECK(quantMode != 1 || (head_size_q == 128 && head_size_v == 128),
                 "950 V3 FP8 requires Q/K/V head dimensions of 128");
+    if (device_fd) {
+        const auto launchCores = fd_active_cores_.value_or(0);
+        TORCH_CHECK(scheduler_metadata_ && paged_KV && (is_varlen_q || mixedKv) &&
+                        seqlen_q > 0 && seqlen_q <= 16 && quantMode != 1 &&
+                        launchCores > 0 && launchCores <= std::min(blockDim, MAX_FD_ACTIVE_CORE_NUM) &&
+                        fd_workspace_bytes_.value_or(0) > 0,
+                    "invalid device FlashDecode launch metadata");
+    }
     TORCH_CHECK(!mixed_launch_ || mixedKv, "mixed KV scheduler metadata requires BF16 Q and FP8 KV");
     if (mixedKv) {
         TORCH_CHECK(paged_KV && page_block_size == 128 && head_size_q == 192 && head_size_v == 192,
@@ -460,6 +468,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         (num_heads_k == 2 || num_heads_k == 4) && num_heads == 16 * num_heads_k &&
         q.is_contiguous() && k.is_contiguous() && v.is_contiguous();
     bool pairedDecode = false;
+    const bool deviceSwaPlan = mixed_launch_ && (*mixed_launch_)[0] == 0;
     std::array<int64_t, 4> launch{blockDim, -1, false, false};
 
     // Explicit metadata retains its original reuse and graph-capture path.
@@ -508,15 +517,44 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         is_causal = maskDer.is_causal;
         is_local = maskDer.is_local;
         const bool hasMask = maskDer.maskType != 0u;
-        const bool hasPairedPlan = mixed_launch_.has_value() && schedMd.nbytes() == optiling::kPairedPlanOffset + sizeof(FAInferTilingData);
-        TORCH_CHECK(hasPairedPlan || static_cast<uint64_t>(schedMd.nbytes()) ==
-                        (mixed_launch_ ? sizeof(FAInferTilingData) : fa_metadata::MetadataBytesWithKv(hasMask, batch_size)),
+        const bool hasPairedPlan = mixed_launch_ && !deviceSwaPlan && !device_fd &&
+            schedMd.nbytes() == optiling::kPairedPlanOffset + sizeof(FAInferTilingData);
+        const auto metadataBytes = mixed_launch_ && !deviceSwaPlan
+            ? sizeof(FAInferTilingData) : fa_metadata::MetadataBytesWithKv(hasMask, batch_size);
+        TORCH_CHECK(device_fd ? schedMd.nbytes() >= sizeof(FAInferTilingData) :
+                    hasPairedPlan || static_cast<uint64_t>(schedMd.nbytes()) ==
+                        metadataBytes,
                     "scheduler_metadata buffer size must exactly match this call's "
                     "causal/window-derived layout");
 
         metaBase = static_cast<uint8_t*>(schedMd.data_ptr());
         tilingDevice = metaBase + fa_metadata::TilingOffset(hasMask);
-        if (mixed_launch_) {
+        if (device_fd) {
+            TORCH_CHECK(!is_local && !deviceSwaPlan && seqlens_k.device() == q.device() &&
+                            (!is_varlen_q || cu_seqlens_q.device() == q.device()) &&
+                            (!seqused_q_ || seqused_q_->device() == q.device()),
+                        "device FlashDecode requires full or causal attention and local length tensors");
+            // The host-visible geometry bounds the launch. The device
+            // tiling selects the exact split plan or ordinary attention.
+            launch[0] = *fd_active_cores_;
+            launch[1] = *fd_workspace_bytes_;
+        } else if (deviceSwaPlan) {
+            const auto& deviceLaunch = *mixed_launch_;
+            const int64_t plannedKvCapacity = deviceLaunch[3];
+            TORCH_CHECK(deviceLaunch[1] == -1 && deviceLaunch[2] == 0 && plannedKvCapacity >= 0 &&
+                            mixedKv && is_varlen_q && paged_KV && is_local && !seqused_q_ &&
+                            !is_softcap && num_splits <= 1 &&
+                            cu_seqlens_q.device() == q.device() && seqlens_k.device() == q.device(),
+                        "device-planned metadata requires packed mixed FP8 SWA on the query NPU");
+            // The AICPU validates Q <= 1 and KV <= plannedKvCapacity. With
+            // 16 Q heads sharing one KV head, that gives at most one task.
+            if (batch_size == 1 && seqlen_q == 1 && q.size(0) == 1 && num_heads == 16 && num_heads_k == 1 &&
+                maskDer.window_left >= 127 && maskDer.window_right == 0 &&
+                plannedKvCapacity > 0 && plannedKvCapacity <= kvSeqlenBound) {
+                launch[0] = 1;
+                launch[3] = true;
+            }
+        } else if (mixed_launch_) {
             launch = *mixed_launch_;
             TORCH_CHECK(launch[0] > 0 && launch[0] <= blockDim && launch[1] >= -1, "invalid mixed KV launch");
             if (hasPairedPlan && pairedLayout && !is_local && launch[0] == MAX_FD_ACTIVE_CORE_NUM && launch[1] >= 0) {
@@ -727,19 +765,24 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     // Native FP16/BF16 reuse an L1 K/V tile across adjacent heads of a paged GQA group.
     // Actual query/KV lengths remain on device, including during graph replay.
     const bool originalPairShape = num_heads == 16 && num_heads_k == 1;
+    const bool originalPairTiles = head_size_q == 192 && head_size_v == 192 && page_block_size == 128;
+    const bool nativeSwaTiles = head_size_q <= 192 && head_size_v <= 192 &&
+        head_size_q % 16 == 0 && head_size_v % 16 == 0;
+    const bool evenGroupSize = (num_heads / num_heads_k) % 2 == 0;
     const bool nativePairShape = quantMode == 0U && fmt == Format::TND && paged_KV && is_varlen_q &&
         !seqused_q_ && seqused_k_.has_value() && !is_varlen_kv && !flashDecodeEnabled && !is_softcap && num_splits <= 1 &&
-        num_heads > num_heads_k && num_heads <= 65535 / 192 &&
-        head_size_q == 192 && head_size_v == 192 &&
-        page_block_size == 128 && seqlen_q >= 128 && q.size(0) >= 1024 &&
-        (mask_category == MaskCategory::MASK_CAUSAL ||
-         (is_local && window_size_left == 511 && window_size_right == 0));
-    const bool residentPrefill = mixedKv && fmt == Format::TND && paged_KV && launch[2] &&
+        num_heads > num_heads_k && num_heads <= 65535 / head_size_q &&
+        seqlen_q >= 128 && q.size(0) >= 1024 &&
+        ((mask_category == MaskCategory::MASK_CAUSAL && originalPairTiles) ||
+         (is_local && nativeSwaTiles &&
+          (evenGroupSize || (originalPairTiles && window_size_left == 511 && window_size_right == 0))));
+    const bool residentEligible = mixedKv && fmt == Format::TND && paged_KV &&
         !flashDecodeEnabled && !is_softcap && !seqused_q_ && num_splits <= 1 &&
         seqlen_q >= 1024 && q.size(0) >= 1024 && is_local &&
-        window_size_left == 511 && window_size_right == 0 &&
-        (num_heads / num_heads_k) % 2U == 0U &&
+        window_size_left == 511 && window_size_right == 0 && evenGroupSize &&
         launchBlockDim % (num_heads / 2U) == 0U;
+    const bool residentPrefill = residentEligible && launch[2];
+    const bool deviceSingleQueryCandidate = deviceSwaPlan && seqlen_q == 1;
     using fa3_profile::TensorPtr;
     const char* kv_length_name = profile_kvcache ? "cache_seqlens" : "seqused_k";
     fa3_profile::TensorInfo profile(
@@ -767,10 +810,13 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
             }
         });
     auto launch_fa_infer = [pairedDecode, singleQueryWindow, residentPrefill, nativePairShape, originalPairShape, fwdArgs,
+                            deviceSwaPlan, residentEligible, deviceSingleQueryCandidate,
                             seqused_q_, seqused_k_, q_descale_, k_descale_, v_descale_,
                             profile = std::move(profile)]() -> int {
-        profile([&] {
-            if (pairedDecode) {
+        profile(fwdArgs.stream, fwdArgs.block_dim, [&] {
+            if (deviceSwaPlan && !singleQueryWindow) {
+                launch_device_planned_swa(fwdArgs, residentEligible, deviceSingleQueryCandidate);
+            } else if (pairedDecode) {
                 launch_paired_decode(fwdArgs);
             } else if (singleQueryWindow) {
                 launch_single_query_window(fwdArgs);

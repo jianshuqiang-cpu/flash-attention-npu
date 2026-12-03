@@ -466,7 +466,7 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
          fa3_profile::TensorPtr(cu_seqlens_q_), fa3_profile::TensorPtr(cu_seqlens_k_),
          fa3_profile::TensorPtr(seqused_q_), fa3_profile::TensorPtr(seqused_k_)},
         {&dq, &dk, &dv});
-    const uint64_t profile_start = profile.Begin();
+    fa3_profile::TensorInfo::LaunchRange profileRange(profile, stream, launch_cores);
     if (q.dtype() == at::kBFloat16) {
         if (is_varlen) {
             DISPATCH_BWD950_FLAGS(bfloat16_t, TND);
@@ -488,7 +488,7 @@ std::vector<at::Tensor> mha_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at:
 #undef DISPATCH_BWD950_FLAGS
 #undef LAUNCH_BWD950
 
-    profile.Report(profile_start);
+    profileRange.Finish();
 
     at::Tensor softmax_d = is_varlen ? at::empty({num_heads, q.size(0)}, q.options().dtype(at::kFloat))
                                      : at::empty({batch_size, num_heads, q_seqlen}, q.options().dtype(at::kFloat));

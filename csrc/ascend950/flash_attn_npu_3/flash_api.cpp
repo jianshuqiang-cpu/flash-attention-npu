@@ -7,6 +7,7 @@
 #include <utility>
 #include <torch/extension.h>
 
+#include "fa_aicpu_profile.hpp"
 #include "mha_fwd.cpp"
 #include "mha_bwd.cpp"
 #include "fa_metadata_args.h"
@@ -14,6 +15,8 @@
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 
 extern __global__ __aicpu__ uint32_t ComputeFAMetadata(void* args);
+extern __global__ __aicpu__ uint32_t ComputeFAFlashDecodeMetadata(void* args);
+extern __global__ __aicpu__ uint32_t ComputeFAMetadataFlags(void* args);
 
 template <typename WriteParameters>
 static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor& kvLengths,
@@ -33,7 +36,8 @@ static at::Tensor GetSchedulerMetadataImpl(FAMetadataArgs args, const at::Tensor
         {&meta}, writeParameters);
     // The caller's stream orders both the length producers and the attention launch.
     auto metadata_task = [handle, args, profile = std::move(profile)]() mutable -> int {
-        profile([&] { ComputeFAMetadata<<<1, nullptr, handle>>>(&args, sizeof(args)); });
+        fa3_profile::LaunchAicpuWithProfile(
+            profile, [&] { ComputeFAMetadata<<<1, nullptr, handle>>>(&args, sizeof(args)); });
         return 0;
     };
     at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_metadata", metadata_task);
@@ -52,10 +56,11 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
                                   std::optional<int64_t> page_size, bool causal, bool hasSoftcap, int64_t num_splits,
                                   int64_t max_seqlen_k, int64_t window_size_left, int64_t window_size_right,
                                   int64_t quant_mode, std::optional<at::Tensor> cu_seqlens_q,
-                                  std::optional<at::ScalarType> qkv_dtype, bool profile_varlen)
+                                  std::optional<at::ScalarType> qkv_dtype, bool profile_varlen, bool device_mixed_swa)
 {
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
-    TORCH_CHECK(num_heads_q % num_heads_kv == 0, "Number of heads in key/value must divide number of heads in query");
+    TORCH_CHECK(num_heads_q > 0 && num_heads_kv > 0 && num_heads_q % num_heads_kv == 0,
+                "Number of heads in key/value must divide number of heads in query");
     TORCH_CHECK(num_splits == 0 || num_splits == 1, "950 backend (v3) only supports num_splits=0 or 1");
     TORCH_CHECK(quant_mode >= 0 && quant_mode <= 2, "unsupported quantization mode");
     TORCH_CHECK(quant_mode != 1 || (headdim == 128 && headdim_v == 128),
@@ -90,6 +95,14 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
 
     const uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
     const uint32_t ps = page_size.has_value() ? static_cast<uint32_t>(page_size.value()) : 128;
+    if (device_mixed_swa) {
+        TORCH_CHECK(quant_mode == 2 && cache_seqlens && cache_seqlens->dim() == 1 && q_cumulative &&
+                        cu_seqlens_q->dim() == 1 && !cu_seqlens_k && page_size == 128 && !hasSoftcap,
+                    "device tiling requires packed BF16 Q with paged FP8 KV and no softcap");
+        TORCH_CHECK(max_seqlen_q >= 0 && max_seqlen_q <= std::numeric_limits<int32_t>::max() &&
+                        max_seqlen_k > 0 && max_seqlen_k <= std::numeric_limits<int32_t>::max(),
+                    "invalid sequence bounds for device tiling");
+    }
 
     FAMetadataArgs args{};
     args.seqlensQAddr = q_lengths.has_value() ? reinterpret_cast<uint64_t>(q_lengths->data_ptr()) : 0;
@@ -107,6 +120,10 @@ at::Tensor get_scheduler_metadata(int64_t batch_size, int64_t max_seqlen_q, int6
     // Match paged forward's mask selection using cache capacity.
     const int64_t maskKvBound = page_size.has_value() ? static_cast<int64_t>(maxNumBlocksPerBatch) * ps : max_seqlen_k;
     FwdMaskDerivation maskDer = DeriveFwdMask(causal, window_size_left, window_size_right, max_seqlen_q, maskKvBound);
+    if (device_mixed_swa) {
+        TORCH_CHECK(maskDer.is_local, "device tiling requires a sliding window within the page capacity");
+        args.pageCapacity = static_cast<uint64_t>(maskKvBound);
+    }
     args.maskType = maskDer.maskType;
     args.windowSizeLeft = maskDer.window_left;
     args.windowSizeRight = maskDer.window_right;
@@ -315,14 +332,17 @@ std::vector<at::Tensor> mha_combine(at::Tensor out_partial, at::Tensor lse_parti
 
     const bool is_fp16 = (out_type == at::kHalf);
     const bool is_bf16 = (out_type == at::kBFloat16);
-    auto launch_combine = [args, is_fp16, is_bf16]() -> int {
-        if (is_fp16) {
-            launch_combine_fp16(args);
-        } else if (is_bf16) {
-            launch_combine_bf16(args);
-        } else {
-            launch_combine_fp32(args);
-        }
+    fa3_profile::TensorInfo profile({&out_partial, &lse_partial}, {&out, return_lse ? &lse_out : nullptr});
+    auto launch_combine = [args, is_fp16, is_bf16, profile = std::move(profile)]() -> int {
+        profile(args.aclStream, args.launchBlockDim, [&] {
+            if (is_fp16) {
+                launch_combine_fp16(args);
+            } else if (is_bf16) {
+                launch_combine_bf16(args);
+            } else {
+                launch_combine_fp32(args);
+            }
+        });
         return 0;
     };
     at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_combine", launch_combine);
@@ -358,14 +378,133 @@ int64_t flash_attn_metadata_flags(const at::Tensor& scheduler_metadata)
         ret = readTiling();
         TORCH_CHECK(ret == ACL_SUCCESS, "flash_attn_metadata_flags: device-to-host copy failed");
     }
-    int64_t flags = 0;
-    if (tiling.qL1BufNum == 2U) {
-        flags |= 1; // paired Q-head pipeline (kernel selected from this flag)
-    }
-    if (tiling.flashDecodeFlag != 0U) {
-        flags |= 2;
+    return ReadFAMetadataFlags(tiling);
+}
+
+static at::Tensor ReadMetadataFlagsOnDevice(const at::Tensor& metadata)
+{
+    TORCH_CHECK(metadata.device().type() == at::kPrivateUse1 && metadata.dtype() == at::kByte &&
+                    metadata.is_contiguous() && metadata.nbytes() >= sizeof(FAInferTilingData),
+                "scheduler_metadata must be a contiguous NPU tiling byte tensor");
+    const c10::OptionalDeviceGuard guard(device_of(metadata));
+    auto flags = at::empty({}, metadata.options().dtype(at::kLong));
+    FAMetadataFlagsArgs args{reinterpret_cast<uint64_t>(metadata.data_ptr()),
+                             reinterpret_cast<uint64_t>(flags.data_ptr())};
+    const auto stream = c10_npu::getCurrentNPUStream();
+    const auto handle = stream.stream(false);
+    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_metadata_flags", [handle, args]() mutable -> int {
+        ComputeFAMetadataFlags<<<1, nullptr, handle>>>(&args, sizeof(args));
+        return 0;
+    });
+    for (const auto* tensor : {&metadata, static_cast<const at::Tensor*>(&flags)}) {
+        c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
     }
     return flags;
+}
+
+// Return only launch quantities derivable from host-visible geometry.
+static std::pair<int64_t, int64_t> PrepareFlashDecodeOnDevice(
+    const at::Tensor& metadata, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    const at::Tensor& pageTable, const std::optional<at::Tensor>& cuQ, const std::optional<at::Tensor>& usedQ,
+    const std::optional<at::Tensor>& usedQOut, const at::Tensor& usedK, int64_t maxQ,
+    bool causal, int64_t left, int64_t right, float softcap, int64_t splits)
+{
+    TORCH_CHECK(q.device().type() == at::kPrivateUse1 && k.device() == q.device() && v.device() == q.device(),
+                "device FlashDecode requires Q, K and V on the same NPU");
+    TORCH_CHECK(metadata.device() == q.device() && metadata.dtype() == at::kByte && metadata.is_contiguous() &&
+                    metadata.nbytes() >= sizeof(FAInferTilingData),
+                "device FlashDecode requires a contiguous NPU tiling byte tensor");
+    const bool packed = cuQ.has_value();
+    const bool mixed = q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::ScalarType::Float8_e4m3fn;
+    TORCH_CHECK((q.scalar_type() == at::kBFloat16 || q.scalar_type() == at::kHalf) &&
+                    (mixed || q.dtype() == k.dtype()) && k.dtype() == v.dtype() && (packed || mixed),
+                "device FlashDecode requires FP16/BF16 TND or mixed BF16/FP8 TND/BSND");
+    TORCH_CHECK(q.dim() == (packed ? 3 : 4) && k.dim() == 4 && v.dim() == 4 && k.size(0) > 0 &&
+                    k.sizes().slice(0, 3) == v.sizes().slice(0, 3) && q.size(-1) == k.size(-1),
+                "device FlashDecode requires compatible Q and paged KV shapes");
+    TORCH_CHECK(maxQ > 0 && maxQ <= 16 && (packed || q.size(1) == maxQ) && softcap >= 0.0f,
+                "device FlashDecode requires a positive declared Q bound of at most 16");
+    TORCH_CHECK(pageTable.dim() == 2 && pageTable.size(0) > 0 && pageTable.size(1) > 0 &&
+                    pageTable.device() == q.device() && pageTable.dtype() == at::kInt,
+                "device FlashDecode requires a nonempty NPU page table");
+    const int64_t batch = pageTable.size(0);
+    const int64_t heads = q.size(-2), kvHeads = k.size(2), dim = q.size(-1), dimV = v.size(-1);
+    const int64_t pageSize = k.size(1);
+    TORCH_CHECK(heads > 0 && kvHeads > 0 && heads % kvHeads == 0 && batch <= INT32_MAX / heads &&
+                    dim > 0 && dim <= 256 && dimV > 0 && dimV <= 256 && q.size(0) > 0 && q.size(0) <= INT32_MAX &&
+                    (packed || q.size(0) == batch), "invalid device FlashDecode Q shape or head counts");
+    TORCH_CHECK(pageSize == 128 || pageSize == 256 || pageSize == 512 || pageSize == 1024,
+                "unsupported device FlashDecode page size");
+    TORCH_CHECK(!mixed || (dim == 192 && dimV == 192 && pageSize == 128),
+                "mixed device FlashDecode requires D192 and page size 128");
+    TORCH_CHECK(pageTable.size(1) <= INT32_MAX / pageSize, "device FlashDecode KV capacity exceeds int32");
+    const int64_t capacity = pageTable.size(1) * pageSize;
+    const auto mask = DeriveFwdMask(causal, left, right, maxQ, capacity);
+    TORCH_CHECK(!mask.is_local, "device FlashDecode requires full or causal attention");
+    auto checkLengths = [&](const at::Tensor& tensor, int64_t elements) {
+        TORCH_CHECK(tensor.device() == q.device() && tensor.scalar_type() == at::kInt &&
+                        tensor.dim() == 1 && tensor.numel() == elements && tensor.is_contiguous(),
+                    "device FlashDecode requires contiguous int32 lengths on the query NPU");
+    };
+    checkLengths(usedK, batch);
+    if (cuQ) {
+        checkLengths(*cuQ, batch + 1);
+    }
+    TORCH_CHECK(usedQ.has_value() == usedQOut.has_value() && (!usedQ || packed),
+                "device FlashDecode used-Q lengths require a packed Q and a device output buffer");
+    if (usedQ) {
+        checkLengths(*usedQ, batch);
+        checkLengths(*usedQOut, batch);
+    }
+
+    const c10::OptionalDeviceGuard guard(device_of(q));
+    const uint32_t planningCores = std::min<uint32_t>(
+        platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic(), MAX_FD_ACTIVE_CORE_NUM);
+    TORCH_CHECK(planningCores > 0U && splits >= 0 && splits <= planningCores && (mixed || splits <= 1),
+                "unsupported split selection for device FlashDecode");
+    const uint32_t launchCores = optiling::FlashDecodeLaunchCores(
+        planningCores, batch, maxQ, heads, kvHeads, capacity, splits);
+    // The legacy contiguous schedule needs at most two partial slots per core.
+    // The mixed Q8 grid may instead write up to eight partials per base task.
+    uint64_t partialCapacity = 2ULL * planningCores;
+    if (mixed && batch > 1 && maxQ >= 8 && heads == 16 * kvHeads && splits == 0 && softcap == 0.0f) {
+        partialCapacity = std::max<uint64_t>(partialCapacity, 8ULL * batch * kvHeads);
+    }
+    const uint64_t rows = optiling::AlignUpU64(std::min<int64_t>(128, maxQ * (heads / kvHeads)), 8U);
+    const uint64_t lseStride = optiling::AlignUpU64(rows / 2U, 8U);
+    const uint64_t workspaceBytes = optiling::AlignUpU64(partialCapacity * 2U * lseStride * sizeof(float), 512U) +
+        partialCapacity * rows * dimV * sizeof(float);
+    FAFlashDecodeMetadataArgs args{
+        reinterpret_cast<uint64_t>(metadata.data_ptr()), cuQ ? reinterpret_cast<uint64_t>(cuQ->data_ptr()) : 0U,
+        usedQ ? reinterpret_cast<uint64_t>(usedQ->data_ptr()) : 0U,
+        usedQOut ? reinterpret_cast<uint64_t>(usedQOut->data_ptr()) : 0U,
+        reinterpret_cast<uint64_t>(usedK.data_ptr()), static_cast<uint64_t>(q.size(0)),
+        static_cast<uint64_t>(capacity), workspaceBytes, static_cast<uint32_t>(batch),
+        static_cast<uint32_t>(maxQ), static_cast<uint32_t>(heads), static_cast<uint32_t>(kvHeads),
+        static_cast<uint32_t>(dim), static_cast<uint32_t>(dimV), static_cast<uint32_t>(pageSize), planningCores,
+        launchCores, mixed ? 2U : 0U, static_cast<uint32_t>(splits), mask.maskType, softcap};
+    const auto stream = c10_npu::getCurrentNPUStream();
+    const auto handle = stream.stream(false);
+    fa3_profile::TensorInfo profile("ComputeFAFlashDecodeMetadata",
+        {{"cu_seqlens_q", fa3_profile::TensorPtr(cuQ)}, {"seqused_q", fa3_profile::TensorPtr(usedQ)},
+         {"cache_seqlens", &usedK}}, {&metadata, fa3_profile::TensorPtr(usedQOut)},
+        [&](std::ostream& fields) {
+            fields << "\"max_seqlen_q\":" << maxQ << ",\"causal\":" << causal
+                   << ",\"window_size\":[" << left << ',' << right << "],\"num_splits\":" << splits;
+        });
+    at_npu::native::OpCommand::RunOpApiV2("ascendc_fa_flash_decode_metadata",
+        [handle, args, profile = std::move(profile)]() mutable -> int {
+            fa3_profile::LaunchAicpuWithProfile(
+                profile, [&] { ComputeFAFlashDecodeMetadata<<<1, nullptr, handle>>>(&args, sizeof(args)); });
+            return 0;
+        });
+    for (const auto* tensor : {&metadata, &usedK, fa3_profile::TensorPtr(cuQ),
+                               fa3_profile::TensorPtr(usedQ), fa3_profile::TensorPtr(usedQOut)}) {
+        if (tensor) {
+            c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
+        }
+    }
+    return {launchCores, static_cast<int64_t>(workspaceBytes)};
 }
 
 // One-time FlashDecode tiling preparation for scheduler_metadata.
@@ -588,7 +727,7 @@ PYBIND11_MODULE(flash_attn_npu_3_950, m)
           py::arg("pack_gqa"), py::arg("sm_margin"), py::arg("return_softmax_lse"), py::arg("layout"),
           py::arg("paired_prefill") = py::none(), py::arg("fd_active_cores") = py::none(),
           py::arg("fd_workspace_bytes") = py::none(), py::arg("mixed_launch") = py::none(),
-          py::arg("profile_kvcache") = false);
+          py::arg("profile_kvcache") = false, py::arg("device_fd") = false);
     m.def("prepare_mixed_tiling", &PrepareMixedTiling, "Prepare mixed KV tiling outside graph capture",
           py::arg("lengths"), py::arg("cu_q"), py::arg("batch"), py::arg("max_q"), py::arg("max_kv"),
           py::arg("heads"), py::arg("kv_heads"), py::arg("causal"), py::arg("left"), py::arg("right"),
@@ -599,9 +738,17 @@ PYBIND11_MODULE(flash_attn_npu_3_950, m)
           py::arg("cu_seqlens_k"), py::arg("page_size"), py::arg("causal"), py::arg("has_softcap"),
           py::arg("num_splits"), py::arg("max_seqlen_k"), py::arg("window_size_left"), py::arg("window_size_right"),
           py::arg("quant_mode"), py::arg("cu_seqlens_q") = py::none(), py::arg("qkv_dtype") = py::none(),
-          py::arg("profile_varlen") = false);
-    m.def("flash_attn_metadata_flags", &flash_attn_metadata_flags,
-          "Host readback of launch-shape flags from scheduler metadata (not capture-safe)");
+          py::arg("profile_varlen") = false, py::arg("device_mixed_swa") = false);
+    m.def("flash_attn_metadata_flags",
+          [](const at::Tensor& metadata, bool on_device) -> py::object {
+              if (on_device) {
+                  return py::cast(ReadMetadataFlagsOnDevice(metadata));
+              }
+              return py::int_(flash_attn_metadata_flags(metadata));
+          }, py::arg("scheduler_metadata"), py::kw_only(), py::arg("on_device") = false);
+    m.attr("fd_metadata_bytes") = sizeof(FAInferTilingData);
+    m.def("prepare_fd_metadata_on_device", &PrepareFlashDecodeOnDevice,
+          "Prepare paged FlashDecode metadata in place on AICPU");
     m.def("flash_attn_prepare_fd_metadata", &flash_attn_prepare_fd_metadata,
           "One-time FlashDecode host tiling uploaded into scheduler metadata (not capture-safe)",
           py::arg("scheduler_metadata"), py::arg("q"), py::arg("k"), py::arg("v"), py::arg("page_table"),

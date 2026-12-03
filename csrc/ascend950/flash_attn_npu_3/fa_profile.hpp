@@ -15,7 +15,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -23,6 +25,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
@@ -30,12 +33,69 @@
 #include <ATen/ATen.h>
 
 #include "acl/acl.h"
+#include "acl/acl_prof.h"
 #include <aprof_pub.h>
 #include "torch_npu/csrc/core/npu/NPUFormat.h"
 
-namespace fa3_profile {
+// Older torch_npu builds may include their bundled ACL header before the
+// CANN header. Use the documented version-1 layout in that case.
+#ifndef ACL_PROF_TENSOR_INFO_DEFINED
+#define ACL_PROF_TENSOR_INFO_DEFINED
+#define ACL_PROF_EVENT_ATTR_VERSION 1
+struct aclprofTensor {
+    uint32_t type;
+    uint32_t format;
+    uint32_t dataType;
+    uint32_t shapeDim;
+    uint32_t shape[8];
+};
+struct aclprofTensorInfo {
+    uint64_t opNameId;
+    uint64_t opTypeId;
+    uint32_t resv;
+    uint32_t tensorNum;
+    uint32_t kernelType;
+    uint32_t blockNums;
+    void* stream;
+    aclprofTensor* tensors;
+};
+struct aclprofEventAttributes {
+    uint16_t version;
+    uint16_t size;
+    uint32_t messageType;
+    union Message {
+        aclprofTensorInfo* tensorInfo;
+    } message;
+};
+extern "C" {
+MSVP_PROF_API uint64_t aclprofStr2Id(const char* message);
+MSVP_PROF_API aclError aclprofRangePushEx(aclprofEventAttributes* attr);
+MSVP_PROF_API aclError aclprofRangePop();
+}
+#endif
 
-inline std::atomic<bool> tensor_info_enabled{false};
+namespace fa3_profile __attribute__((visibility("hidden"))) {
+
+constexpr unsigned kShapes = 1;
+constexpr unsigned kTaskL0 = 2;
+constexpr unsigned kAttributes = 4;
+inline std::atomic<unsigned> mode{0};
+inline std::atomic<uint64_t> sequence{0};
+
+inline bool SampleOptionEquals(std::string_view options, std::string_view key, std::string_view expected)
+{
+    constexpr std::string_view whitespace = " \t\r\n";
+    const auto field = options.find(key);
+    if (field == std::string_view::npos) {
+        return false;
+    }
+    const auto colon = options.find_first_not_of(whitespace, field + key.size());
+    if (colon == std::string_view::npos || options[colon] != ':') {
+        return false;
+    }
+    const auto value = options.find_first_not_of(whitespace, colon + 1);
+    return value != std::string_view::npos && options.substr(value, expected.size()) == expected;
+}
 
 inline int32_t UpdateProfilingState(uint32_t control, void* data, uint32_t length)
 {
@@ -45,14 +105,30 @@ inline int32_t UpdateProfilingState(uint32_t control, void* data, uint32_t lengt
 
     const auto& command = *static_cast<const MsprofCommandHandle*>(data);
     switch (command.type) {
-    case PROF_COMMANDHANDLE_TYPE_START:
-        tensor_info_enabled.store((command.profSwitch & PROF_TASK_TIME_MASK) != 0 &&
-                                      (command.profSwitch & PROF_TASK_TIME_L1_MASK) != 0,
-                                  std::memory_order_relaxed);
+    case PROF_COMMANDHANDLE_TYPE_START: {
+        const bool shapes = (command.profSwitch & PROF_TASK_TIME_MASK) != 0 &&
+                            (command.profSwitch & PROF_TASK_TIME_L1_MASK) != 0;
+        unsigned active = shapes ? kShapes : 0U;
+        if (shapes) {
+            const char* config = std::getenv("PROFILER_SAMPLECONFIG");
+            const std::string_view options(config ? config : "");
+            // In-process Level1 profiling can start without a sample config.
+            // Use task-level reporting only for explicitly requested L0 shapes.
+            if (SampleOptionEquals(options, "\"taskTime\"", "\"l0\"") &&
+                SampleOptionEquals(options, "\"aicoreShape\"", "\"on\"")) {
+                active |= kTaskL0;
+            }
+            if ((command.profSwitch & PROF_MSPROFTX_MASK) != 0 ||
+                SampleOptionEquals(options, "\"msproftx\"", "\"on\"")) {
+                active |= kAttributes;
+            }
+        }
+        mode.store(active, std::memory_order_relaxed);
         break;
+    }
     case PROF_COMMANDHANDLE_TYPE_STOP:
     case PROF_COMMANDHANDLE_TYPE_FINALIZE:
-        tensor_info_enabled.store(false, std::memory_order_relaxed);
+        mode.store(0, std::memory_order_relaxed);
         break;
     default:
         break;
@@ -62,14 +138,15 @@ inline int32_t UpdateProfilingState(uint32_t control, void* data, uint32_t lengt
 
 inline void RegisterProfilingCallback()
 {
-    // CANN sends its l0 + aicore-shape switch to the ACLNN reporting module.
+    // CANN delivers tensor-info switches through the ACLNN reporting module.
     constexpr uint32_t nnopbase_module_id = 61;
-    (void)MsprofRegisterCallback(nnopbase_module_id, UpdateProfilingState);
+    static const int32_t status = MsprofRegisterCallback(nnopbase_module_id, UpdateProfilingState);
+    (void)status;
 }
 
 inline bool IsEnabled()
 {
-    return tensor_info_enabled.load(std::memory_order_relaxed);
+    return (mode.load(std::memory_order_relaxed) & kShapes) != 0;
 }
 
 inline aclDataType ProfileDataType(at::ScalarType type)
@@ -129,10 +206,19 @@ class TensorInfo {
     TensorInfo(const char* scope, std::initializer_list<TensorArgument> inputs,
                std::initializer_list<const at::Tensor*> outputs, WriteParameters writeParameters)
     {
-        if (!IsEnabled()) {
+        const auto active = mode.load(std::memory_order_relaxed);
+        if ((active & kShapes) == 0) {
             return;
         }
+        scope_ = scope;
         tensors_.reserve(inputs.size() + outputs.size());
+        if ((active & (kTaskL0 | kAttributes)) == 0) {
+            for (const auto& input : inputs) {
+                Append(input.tensor, MSPROF_GE_TENSOR_TYPE_INPUT);
+            }
+            AppendOutputs(outputs);
+            return;
+        }
         std::ostringstream fields;
         fields.imbue(std::locale::classic());
         fields << std::boolalpha << "{\"fa3_scope\":\"" << scope << "\",\"inputs\":[";
@@ -150,17 +236,90 @@ class TensorInfo {
         AppendOutputs(outputs);
     }
 
-    uint64_t Begin() const
-    {
-        return !tensors_.empty() && IsEnabled() ? MsprofSysCycleTime() : 0;
-    }
-
-    void Report(uint64_t begin) const
-    {
-        if (begin == 0) {
-            return;
+    class LaunchRange {
+      public:
+        LaunchRange(const TensorInfo& profile, aclrtStream stream, uint32_t blockDim)
+            : profile_(profile)
+        {
+            const auto active = mode.load(std::memory_order_relaxed);
+            if ((active & kShapes) == 0 || profile.tensors_.empty()) {
+                return;
+            }
+            taskL0_ = (active & kTaskL0) != 0;
+            trace_ = (active & kAttributes) != 0 && !profile.parameters_.empty();
+            if (taskL0_ || trace_) {
+                begin_ = MsprofSysCycleTime();
+            }
+            if (taskL0_) {
+                return;
+            }
+            // Associate descriptors with the real launch on this thread and stream.
+            const uint64_t id = aclprofStr2Id("Refer_to_kernelName");
+            if (id == std::numeric_limits<uint64_t>::max()) {
+                return;
+            }
+            info_.opNameId = id;
+            info_.opTypeId = id;
+            info_.tensorNum = static_cast<uint32_t>(profile.tensors_.size());
+            info_.blockNums = blockDim;
+            info_.stream = stream;
+            info_.tensors = const_cast<aclprofTensor*>(profile.tensors_.data());
+            attributes_.version = ACL_PROF_EVENT_ATTR_VERSION;
+            attributes_.size = sizeof(attributes_.message);
+            attributes_.messageType = 0; // Tensor information
+            attributes_.message.tensorInfo = &info_;
+            pushed_ = aclprofRangePushEx(&attributes_) == ACL_SUCCESS;
         }
 
+        LaunchRange(const LaunchRange&) = delete;
+        LaunchRange& operator=(const LaunchRange&) = delete;
+
+        ~LaunchRange()
+        {
+            if (pushed_) {
+                (void)aclprofRangePop();
+            }
+        }
+
+        void Finish()
+        {
+            if (taskL0_ && begin_ != 0) {
+                profile_.ReportTaskL0(begin_);
+            }
+            if (pushed_) {
+                (void)aclprofRangePop();
+                pushed_ = false;
+            }
+            if (trace_ && begin_ != 0) {
+                profile_.ReportTraceParameters(begin_);
+            }
+        }
+
+      private:
+        const TensorInfo& profile_;
+        aclprofTensorInfo info_{};
+        aclprofEventAttributes attributes_{};
+        uint64_t begin_ = 0;
+        bool taskL0_ = false;
+        bool trace_ = false;
+        bool pushed_ = false;
+    };
+
+    template <typename Launch>
+    void operator()(aclrtStream stream, uint32_t blockDim, Launch&& launch) const
+    {
+        if (tensors_.empty()) {
+            launch();
+            return;
+        }
+        LaunchRange range(*this, stream, blockDim);
+        launch();
+        range.Finish();
+    }
+
+  private:
+    void ReportTaskL0(uint64_t begin) const
+    {
         // Keep the task's original device kernel name in msprof.
         constexpr char kernel_name_ref[] = "Refer_to_kernelName";
         MsprofApi launch{};
@@ -185,7 +344,14 @@ class TensorInfo {
             MsprofTensorInfo info{};
             info.opName = launch.itemId;
             info.tensorNum = std::min<size_t>(tensors_.size() - offset, MSPROF_GE_TENSOR_DATA_NUM);
-            std::copy_n(tensors_.data() + offset, info.tensorNum, info.tensorData);
+            for (uint32_t i = 0; i < info.tensorNum; ++i) {
+                const auto& src = tensors_[offset + i];
+                auto& dst = info.tensorData[i];
+                dst.tensorType = src.type;
+                dst.format = src.format;
+                dst.dataType = src.dataType;
+                std::copy_n(src.shape, src.shapeDim, dst.shape);
+            }
             std::memcpy(event.data, &info, sizeof(info));
             (void)MsprofReportAdditionalInfo(1, &event, sizeof(event));
         }
@@ -205,15 +371,36 @@ class TensorInfo {
         }
     }
 
-    template <typename Launch>
-    void operator()(Launch&& launch) const
+    void ReportTraceParameters(uint64_t begin) const
     {
-        const uint64_t begin = Begin();
-        launch();
-        Report(begin);
+        // CANN allows 126 bytes in a stamp. Reassemble the JSON by launch and part.
+        constexpr size_t maxMessageLength = 126;
+        char message[maxMessageLength + 1];
+        const auto id = sequence.fetch_add(1, std::memory_order_relaxed);
+        auto* stamp = aclprofCreateStamp();
+        if (stamp == nullptr) {
+            return;
+        }
+        size_t offset = 0;
+        for (unsigned part = 0; offset < parameters_.size(); ++part) {
+            const int prefix = std::snprintf(message, sizeof(message), "950/FA3/%s launch=%llu part=%u begin=%llu ",
+                                             scope_, static_cast<unsigned long long>(id), part,
+                                             static_cast<unsigned long long>(begin));
+            if (prefix < 0 || static_cast<size_t>(prefix) >= maxMessageLength) {
+                break;
+            }
+            const size_t count = std::min(maxMessageLength - static_cast<size_t>(prefix), parameters_.size() - offset);
+            std::memcpy(message + prefix, parameters_.data() + offset, count);
+            const auto length = static_cast<uint32_t>(prefix + count);
+            message[length] = '\0';
+            if (aclprofSetStampTraceMessage(stamp, message, length) == ACL_SUCCESS) {
+                (void)aclprofMark(stamp);
+            }
+            offset += count;
+        }
+        (void)aclprofDestroyStamp(stamp);
     }
 
-  private:
     bool Append(const at::Tensor* tensor, uint32_t direction)
     {
         if (tensor == nullptr || !tensor->defined() || tensor->device().type() != at::kPrivateUse1 ||
@@ -226,9 +413,10 @@ class TensorInfo {
             return false;
         }
         auto& desc = tensors_.emplace_back();
-        desc.tensorType = direction;
+        desc.type = direction;
         desc.format = static_cast<uint32_t>(at_npu::native::get_npu_format(*tensor));
         desc.dataType = static_cast<uint32_t>(ProfileDataType(tensor->scalar_type()));
+        desc.shapeDim = static_cast<uint32_t>(tensor->dim());
         std::copy(sizes.begin(), sizes.end(), desc.shape);
         return true;
     }
@@ -241,7 +429,8 @@ class TensorInfo {
     }
 
     // The queued launch owns the descriptors and attributes.
-    std::vector<MsrofTensorData> tensors_;
+    const char* scope_ = nullptr;
+    std::vector<aclprofTensor> tensors_;
     std::string parameters_;
 };
 

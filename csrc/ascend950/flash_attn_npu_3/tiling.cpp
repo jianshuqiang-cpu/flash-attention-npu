@@ -25,6 +25,7 @@ const uint32_t MAX_KV_STACK_LEN = 512;
 const uint32_t Q_TILE_CEIL = 128;
 const uint32_t WORKSPACE_BLOCK_SIZE_DB = Q_TILE_CEIL * MAX_KV_STACK_LEN;
 const uint32_t BASE_KV_SIZE = 128;
+const uint32_t FD_MIN_KV_SEQLEN = 1024;
 const uint32_t PRELANCH_NUM = 3;
 const uint64_t ASCEND950_L1_SIZE = 512ULL * 1024ULL;
 const uint64_t RESCALE_OTMP_STAGE_SIZE = 32ULL * 1024ULL;
@@ -158,11 +159,11 @@ class FAInferTiling {
 
 FAInferTiling::FAInferTiling(const FAInferContext& faInfo) : faInfo_(faInfo) {}
 
-uint32_t FAInferTiling::GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize)
+static uint32_t QueryHeadsPerTask(uint32_t qSeqlen, uint32_t groupSize, bool useSmallTile)
 {
     uint32_t qRowNumCeil = Q_TILE_CEIL;
     uint32_t qNBlockTile = (qSeqlen != 0) ? (qRowNumCeil / qSeqlen) / N_SPLIT_HELPER * N_SPLIT_HELPER : Q_TILE_CEIL;
-    if (GetQSBlockTile(faInfo_.maxKvSeqlen) < Q_TILE_CEIL && qSeqlen != 0) {
+    if (useSmallTile && qSeqlen != 0) {
         constexpr uint32_t MAX_M_FOR_LARGE_D = Q_TILE_CEIL / 2U;
         uint32_t maxQNBlockTile = std::max(MAX_M_FOR_LARGE_D / qSeqlen, 1U);
         qNBlockTile = std::min(qNBlockTile, maxQNBlockTile);
@@ -173,6 +174,33 @@ uint32_t FAInferTiling::GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize)
     }
     qNBlockTile = std::max(qNBlockTile, static_cast<uint32_t>(1));
     return qNBlockTile;
+}
+
+uint32_t FAInferTiling::GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize)
+{
+    return QueryHeadsPerTask(qSeqlen, groupSize, GetQSBlockTile(faInfo_.maxKvSeqlen) < Q_TILE_CEIL);
+}
+
+static uint32_t FlashDecodeLaunchCores(uint32_t planningCores, uint32_t batch, uint32_t maxQ,
+                                      uint32_t heads, uint32_t kvHeads, uint32_t capacity, uint32_t splits)
+{
+    // Device FlashDecode accepts maxQ <= 16, so each request fits in one Q
+    // tile. Use its largest possible Q and the smaller tile to bound the
+    // number of head groups before the actual lengths are read on device.
+    const uint32_t groupSize = heads / kvHeads;
+    const uint32_t headsPerTask = QueryHeadsPerTask(maxQ, groupSize, true);
+    const uint64_t baseTasks = uint64_t(batch) * kvHeads * ((groupSize + headsPerTask - 1U) / headsPerTask);
+
+    // A core needs at least one KV tile or one empty base task. When
+    // splitting is disabled, each base contributes at most one segment.
+    uint32_t segments = 1U;
+    if (splits != 1U && capacity >= FD_MIN_KV_SEQLEN) {
+        segments = (capacity + BASE_KV_SIZE - 1U) / BASE_KV_SIZE;
+        if (splits != 0U) {
+            segments = std::min(segments, splits);
+        }
+    }
+    return static_cast<uint32_t>(std::min<uint64_t>(planningCores, baseTasks * segments));
 }
 
 uint32_t FAInferTiling::GetQSBlockTile(int64_t kvSeqlen)
