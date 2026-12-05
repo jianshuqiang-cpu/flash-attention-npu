@@ -1025,11 +1025,9 @@ class FAInferKernel {
         // Causal mask bounds are task invariants: hoist them out of the per-tile
         // loop so each KV tile only compares against the cached values.
         int64_t causalTriUp = 0;
-        uint32_t causalTriDown = 0;
         uint32_t causalLastNoMaskTile = 0;
         if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_CAUSAL) {
             causalTriUp = static_cast<int64_t>(noSkipKvS) - static_cast<int64_t>(qSBlockSize);
-            causalTriDown = static_cast<uint32_t>(noSkipKvS);
             if (causalTriUp + 1U == kvSeqlen) {
                 causalLastNoMaskTile = kvSLoopNumTotal - 1U;
             } else if (causalTriUp + 1U == kvSeqlenOld) {
@@ -1152,17 +1150,17 @@ class FAInferKernel {
                 uint32_t kvSEndIdx = kvSStartIdx + desc.stackSeqTile;
                 if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_CAUSAL) {
                     const int64_t triUp = causalTriUp;
-                    const uint32_t triDown = causalTriDown;
                     bool doTriUMask = triUp < static_cast<int64_t>(kvSEndIdx - 1U);
                     // A single call site per branch: the softmax body is fully
                     // inlined, so duplicating the call for the flash-decode flag
                     // doubles the per-tile instruction footprint (icache pressure).
                     const bool isFlashDecode = (flashDecodeFlag != 0U);
                     if (doTriUMask) {
-                        epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], gMask, layOutP, layOutS, layOutMask,
+                        const int64_t diagS0 = triUp - static_cast<int64_t>(kvSStartIdx);
+                        epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS,
                                               actualBlockShapeQK, desc.firstStack, qSBlockSize, qNBlockSize,
-                                              curStackTileMod, desc.taskStateSlot, qkReady, softmaxPingPongFlag, triUp,
-                                              triDown, kvSStartIdx, kvSEndIdx, isFlashDecode ? isSplitKV : false);
+                                              curStackTileMod, desc.taskStateSlot, qkReady, softmaxPingPongFlag, diagS0,
+                                              isFlashDecode ? isSplitKV : false);
                     } else {
                         const uint32_t lastNoMaskTile = causalLastNoMaskTile;
                         const int32_t lastNoMaskStackId =

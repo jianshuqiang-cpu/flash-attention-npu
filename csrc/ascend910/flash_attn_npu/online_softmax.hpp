@@ -21,6 +21,7 @@
 #include "catlass/gemm_coord.hpp"
 #include "catlass/matrix_coord.hpp"
 #include "fa_block.h"
+#include "../causal_mask.hpp"
 #include "alibi.hpp"
 
 namespace Catlass::Epilogue::Block {
@@ -1151,11 +1152,10 @@ public:
 
     __aicore__ inline
     void operator()(AscendC::GlobalTensor<ElementOutput> gOutput, AscendC::GlobalTensor<ElementInput> gInput,
-        AscendC::GlobalTensor<ElementMask> gMask, const LayoutOutput &layoutOutput, const LayoutInput &layoutInput,
-        const LayoutInput &layoutMask, GemmCoord actualBlockShape, uint32_t isFirstStackTile, uint32_t qSBlockSize,
+        const LayoutOutput &layoutOutput, const LayoutInput &layoutInput,
+        GemmCoord actualBlockShape, uint32_t isFirstStackTile, uint32_t qSBlockSize,
         uint32_t qNBlockSize, uint32_t curStackTileMod, uint32_t taskStateSlot, Arch::CrossCoreFlag qkReady,
-        uint32_t& softmaxPingPongFlag, int64_t triUp, uint32_t triDown,
-        uint32_t kvSStartIdx, uint32_t kvSEndIdx, bool isSplitKV = false,
+        uint32_t& softmaxPingPongFlag, int64_t diagS0, uint32_t kvSStartIdx, bool isSplitKV = false,
         int64_t qSBlockBaseIdx = 0, int64_t qNBlockBaseIdx = 0,
         int64_t qKSeqDiff = 0, int64_t slopesBatchOffset = 0)
     {
@@ -1163,85 +1163,15 @@ public:
         uint32_t columnNum = actualBlockShape.n();
         uint32_t columnNumRound = RoundUp(columnNum, BLOCK_SIZE_IN_BYTE);
         uint32_t columnNumPad = layoutInput.stride(0);
-        uint32_t maskStride = layoutMask.stride(0);
         uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
         uint32_t subBlockNum = AscendC::GetSubBlockNum();
 
         uint32_t qNSplitSubBlock = qNBlockSize / subBlockNum;
-        uint32_t qNThisSubBlock = (qNBlockSize == 1) ?
-            0 : (subBlockIdx == 1) ? (qNBlockSize - qNSplitSubBlock) : qNSplitSubBlock;
         uint32_t rowSplitSubBlock = (qNBlockSize == 1) ?
             (qSBlockSize / 2) : (qSBlockSize * qNSplitSubBlock);
         uint32_t rowActualThisSubBlock = (subBlockIdx == 1) ?
             (rowNum - rowSplitSubBlock) : rowSplitSubBlock;
         uint32_t rowOffsetThisSubBlock = subBlockIdx * rowSplitSubBlock;
-
-        uint32_t tokenNumPerHeadThisSubBlock = Min(qSBlockSize, rowActualThisSubBlock);
-        uint32_t maskOffsetThisSubBlock = (qNBlockSize == 1) ?
-            rowOffsetThisSubBlock : 0;
-
-        // Causal mask tile: the UNIT triangle read from the mask origin at
-        // rows [rowShift, rowShift+rowNum), cols [0, maskColumn), applied at
-        // S column addMaskUbOffset = S0 = RoundDown(triUp - kvSStartIdx, 32).
-        // mask[r][c] = [c > r] is constant along diagonals, so the triangle
-        // shifted by S0 columns and rowShift rows equals the triangle at the
-        // true diagonal: hidden iff c = m - S0 > rowShift + qrow, i.e.
-        // kvSStartIdx + m > triUp + qrow. S0 must stay 32-aligned: this
-        // reproduces the legacy corner-only read pattern exactly (same mask
-        // rows, same add span ending at columnNumRound — never crossing into
-        // the next UB row), and keeps every ApplyMask tail count an 8-multiple
-        // (the 910 vector mask/address granularity is 8 fp32; unaligned tails
-        // raise device error 507015). The legacy corner-only form branched on
-        // triUp >= kvSStartIdx and rounded triUp down to 32: for unaligned
-        // append-KV diagonals (e.g. 513 with old=1535) RoundDown(triUp,32)
-        // fell below kvSStartIdx while triUp >= kvSStartIdx, so addMaskUbOffset
-        // went negative and wrapped to uint32 -> OOB write crash. The diag-
-        // based branch below fixes that; the full-tile form (read rows
-        // [triUp ...], maskColumn = columnNum) clamped rows by the whole-tile
-        // rowNum, shifting the diagonal by (qNBlockSize-1)*qSBlockSize; and
-        // an 8-aligned S0 variant broke the row-fit invariant (S0 +
-        // maskColumnRound > columnNumRound, e.g. varlen diagonals with
-        // triUp % 32 == 13) — both are subsumed by the 32-aligned form plus
-        // the ApplyMask span trim.
-        uint32_t gmOffsetMaskRow;
-        uint32_t gmOffsetMaskColumn;
-        uint32_t maskColumn;
-        uint32_t addMaskUbOffset;
-        int64_t diagColLocal = triUp - static_cast<int64_t>(kvSStartIdx);
-        if (diagColLocal >= 0) {
-            // diagonal cuts through this tile: 32-aligned add start (matches
-            // the legacy corner-only read pattern, so the mask data rows and
-            // the add span are identical to it — keep it that way: the span
-            // then always ends exactly at columnNumRound), the residue (<32)
-            // absorbed as the mask row shift. 32-alignment also keeps every
-            // ApplyMask tail count an 8-multiple (the 910 vector mask and
-            // address granularity), and the diag-based branch (instead of
-            // triUp >= kvSStartIdx) never goes negative for unaligned
-            // append-KV diagonals (e.g. 513 with old=1535) -> no uint32 wrap.
-            uint32_t diagU = static_cast<uint32_t>(diagColLocal);
-            addMaskUbOffset = RoundDown(diagU, BLOCK_SIZE_IN_BYTE);
-            gmOffsetMaskRow = diagU - addMaskUbOffset;
-            gmOffsetMaskColumn = 0;
-            maskColumn = columnNum - addMaskUbOffset;
-        } else {
-            // tile fully below the diagonal (all-visible prefix): full-width
-            // triangle shifted right so its diagonal lands at triUp.
-            gmOffsetMaskRow = 0;
-            // A diagonal farther left than this Q tile masks every element.
-            // Use an equivalent in-range all-one triangle slice, including
-            // append writeback blocks far beyond the causal visible range.
-            gmOffsetMaskColumn = static_cast<uint32_t>(
-                AscendC::Std::min(-diagColLocal, static_cast<int64_t>(qSBlockSize)));
-            maskColumn = columnNum;
-            addMaskUbOffset = 0;
-        }
-        uint32_t maskColumnRound = RoundUp(maskColumn, BLOCK_SIZE_IN_BYTE);
-
-
-        int64_t offsetMask =
-            layoutMask.GetOffset(MatrixCoord(gmOffsetMaskRow + maskOffsetThisSubBlock, gmOffsetMaskColumn));
-        auto gMaskThisSubBlock = gMask[offsetMask];
-        auto layoutMaskThisSubBlock = layoutMask;
 
         uint32_t maxRowNumPerLoop = MAX_UB_S_ELEM_NUM / columnNumRound;
         uint32_t rowNumTile = RoundDown(maxRowNumPerLoop, FLOAT_BLOCK_SIZE);
@@ -1260,24 +1190,7 @@ public:
                 uint32_t rowOffsetIoGm = rowOffsetCurLoop + rowOffsetThisSubBlock;
                 uint32_t rowNumCurLoop = (rowLoopIdx == rowLoopNum - 1) ?
                     (rowActualThisSubBlock - rowOffsetCurLoop) : rowNumTile;
-                // loop 0 mask load before cross core sync
                 if (rowLoopIdx == 0) {
-                    // the token idx of the start token of the prologue part
-                    uint32_t proTokenIdx = rowOffsetCurLoop % tokenNumPerHeadThisSubBlock;
-                    // the token num of the prologue part
-                    uint32_t proTokenNum =
-                        Min(rowNumCurLoop, (tokenNumPerHeadThisSubBlock - proTokenIdx)) % tokenNumPerHeadThisSubBlock;
-                    // the token num of the epilogue part
-                    uint32_t integralHeadNum = (rowNumCurLoop - proTokenNum) / tokenNumPerHeadThisSubBlock;
-                    // the number of integral heads within a cycle
-                    uint32_t epiTokenNum = rowNumCurLoop - proTokenNum - integralHeadNum * tokenNumPerHeadThisSubBlock;
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
-                    CopyMaskGmToUb(
-                        gMaskThisSubBlock,
-                        maskColumn, maskColumnRound, maskStride,
-                        tokenNumPerHeadThisSubBlock,
-                        proTokenIdx, proTokenNum, integralHeadNum, epiTokenNum, false);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
                     Arch::CrossCoreWaitFlag(qkReady);
                 }
                 int64_t offsetInput = layoutInput.GetOffset(MatrixCoord(rowOffsetIoGm, 0));
@@ -1294,14 +1207,6 @@ public:
                 uint32_t rowNumCurLoop = (delayedRowLoopIdx == rowLoopNum - 1) ?
                     (rowActualThisSubBlock - rowOffsetCurLoop) : rowNumTile;
 
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
-                // EVENT_ID2 starts set; also wait for both unmasked P stores before mask conversion.
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
-                UpCastMask<half, ElementMask>(maskUbTensor16, maskUbTensor, rowNumCurLoop, columnNumRound);
-                UpCastMask<float, half>(maskUbTensor32, maskUbTensor16, rowNumCurLoop, columnNumRound);
-
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(pingpongFlag);
                 ScaleS((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
                 if constexpr (HAS_SOFTCAP_) {
@@ -1314,17 +1219,14 @@ public:
                         alibiSlopesGm, slopesBatchOffset, alibiWorkUb,
                         static_cast<int64_t>(kvSStartIdx));
                 }
-                ApplyMask(
-                    (pingpongFlag * MAX_UB_S_ELEM_NUM),
-                    rowNumCurLoop, columnNumRound,
-                    maskColumnRound, addMaskUbOffset);
-                // P and mask share UB: finish SubCoreCompute (CopyP + Set EVENT_ID0)
-                // before prefetching the next mask tile.
+                fa_forward::ApplyCausalMask(lsUbTensor[pingpongFlag * MAX_UB_S_ELEM_NUM], rowNumCurLoop,
+                                            columnNum, columnNumRound, diagS0,
+                                            rowOffsetThisSubBlock + rowOffsetCurLoop, qSBlockSize);
                 uint32_t rowOffsetIoGm = rowOffsetCurLoop + rowOffsetThisSubBlock;
                 int64_t offsetOutput = layoutOutput.GetOffset(MatrixCoord(rowOffsetIoGm, 0));
                 auto gOutputCurLoop = gOutput[offsetOutput];
                 auto layoutOutputCurLoop = layoutOutput.GetTileLayout(MatrixCoord(rowNumCurLoop, columnNum));
-                SubCoreCompute<true>(
+                SubCoreCompute<false>(
                     gOutputCurLoop,
                     layoutOutputCurLoop,
                     rowOffsetCurLoop,
@@ -1339,25 +1241,6 @@ public:
                     rowOffsetIoGm,
                     qSBlockSize,
                     isSplitKV);
-                // next loop mask load (after P copy releases shared UB via EVENT_ID0)
-                if (rowLoopIdx < rowLoopNum) {
-                    uint32_t nextRowOffsetCurLoop = rowLoopIdx * rowNumTile;
-                    uint32_t nextRowNumCurLoop =
-                        (rowLoopIdx == rowLoopNum - 1) ? (rowActualThisSubBlock - nextRowOffsetCurLoop) : rowNumTile;
-                    uint32_t proTokenIdx = nextRowOffsetCurLoop % tokenNumPerHeadThisSubBlock;
-                    uint32_t proTokenNum =
-                        Min(nextRowNumCurLoop, (tokenNumPerHeadThisSubBlock - proTokenIdx)) % tokenNumPerHeadThisSubBlock;
-                    uint32_t integralHeadNum = (nextRowNumCurLoop - proTokenNum) / tokenNumPerHeadThisSubBlock;
-                    uint32_t epiTokenNum =
-                        nextRowNumCurLoop - proTokenNum - integralHeadNum * tokenNumPerHeadThisSubBlock;
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
-                    CopyMaskGmToUb(
-                        gMaskThisSubBlock,
-                        maskColumn, maskColumnRound, maskStride,
-                        tokenNumPerHeadThisSubBlock,
-                        proTokenIdx, proTokenNum, integralHeadNum, epiTokenNum, false);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
-                }
             }
             if (rowLoopIdx < rowLoopNum) {
                 softmaxPingPongFlag++;

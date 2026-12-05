@@ -1058,20 +1058,20 @@ class FAInferKernel {
                 epilogueOnlineSoftmax.set_gmOffsetDrop(gmOffsetDrop + kvSStartIdx / 8);
                 if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_CAUSAL) {
                     int64_t triUp = static_cast<int64_t>(noSkipKvS) - static_cast<int64_t>(qSBlockSize);
-                    uint32_t triDown = static_cast<uint32_t>(noSkipKvS);
                     bool doTriUMask = triUp < static_cast<int64_t>(kvSEndIdx - 1U);
                     if (doTriUMask) {
+                        const int64_t diagS0 = triUp - static_cast<int64_t>(kvSStartIdx);
                         if constexpr (FLASH_DECODE_FLAG) {
-                            epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], gMask, layOutP, layOutS, layOutMask,
+                            epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS,
                                                   actualBlockShapeQK, desc.firstStack, qSBlockSize, qNBlockSize,
                                                   curStackTileMod, desc.taskStateSlot, qkReady, softmaxPingPongFlag,
-                                                  triUp, triDown, kvSStartIdx, kvSEndIdx, isSplitKV, qSBlockBaseIdx,
+                                                  diagS0, kvSStartIdx, isSplitKV, qSBlockBaseIdx,
                                                   qNBlockBaseIdx, qKSeqDiff, slopesBatchOffset);
                         } else {
-                            epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], gMask, layOutP, layOutS, layOutMask,
+                            epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS,
                                                   actualBlockShapeQK, desc.firstStack, qSBlockSize, qNBlockSize,
                                                   curStackTileMod, desc.taskStateSlot, qkReady, softmaxPingPongFlag,
-                                                  triUp, triDown, kvSStartIdx, kvSEndIdx, false, qSBlockBaseIdx,
+                                                  diagS0, kvSStartIdx, false, qSBlockBaseIdx,
                                                   qNBlockBaseIdx, qKSeqDiff, slopesBatchOffset);
                         }
                     } else {

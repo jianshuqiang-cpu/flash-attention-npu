@@ -21,6 +21,7 @@
 #include "catlass/gemm_coord.hpp"
 #include "catlass/matrix_coord.hpp"
 #include "fa_block.h"
+#include "../causal_mask.hpp"
 
 namespace Catlass::Epilogue::Block {
 
@@ -620,58 +621,23 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
 
     __aicore__ inline void
     operator()(AscendC::GlobalTensor<ElementOutput> gOutput, AscendC::GlobalTensor<ElementInput> gInput,
-               AscendC::GlobalTensor<ElementMask> gMask, const LayoutOutput& layoutOutput,
-               const LayoutInput& layoutInput, const LayoutInput& layoutMask, GemmCoord actualBlockShape,
+               const LayoutOutput& layoutOutput,
+               const LayoutInput& layoutInput, GemmCoord actualBlockShape,
                uint32_t isFirstStackTile, uint32_t qSBlockSize, uint32_t qNBlockSize, uint32_t curStackTileMod,
-               uint32_t taskStateSlot, Arch::CrossCoreFlag qkReady, uint32_t& softmaxPingPongFlag, int64_t triUp,
-               uint32_t triDown, uint32_t kvSStartIdx, uint32_t kvSEndIdx, bool isSplitKV = false)
+               uint32_t taskStateSlot, Arch::CrossCoreFlag qkReady, uint32_t& softmaxPingPongFlag, int64_t diagS0,
+               bool isSplitKV = false)
     {
         uint32_t rowNum = actualBlockShape.m();
         uint32_t columnNum = actualBlockShape.n();
         uint32_t columnNumRound = RoundUp(columnNum, BLOCK_SIZE_IN_BYTE);
         uint32_t columnNumPad = layoutInput.stride(0);
-        uint32_t maskStride = layoutMask.stride(0);
         uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
         uint32_t subBlockNum = AscendC::GetSubBlockNum();
 
         uint32_t qNSplitSubBlock = qNBlockSize / subBlockNum;
-        uint32_t qNThisSubBlock = (qNBlockSize == 1)   ? 0
-                                  : (subBlockIdx == 1) ? (qNBlockSize - qNSplitSubBlock)
-                                                       : qNSplitSubBlock;
         uint32_t rowSplitSubBlock = (qNBlockSize == 1) ? (qSBlockSize / 2) : (qSBlockSize * qNSplitSubBlock);
         uint32_t rowActualThisSubBlock = (subBlockIdx == 1) ? (rowNum - rowSplitSubBlock) : rowSplitSubBlock;
         uint32_t rowOffsetThisSubBlock = subBlockIdx * rowSplitSubBlock;
-
-        uint32_t tokenNumPerHeadThisSubBlock = Min(qSBlockSize, rowActualThisSubBlock);
-        uint32_t maskOffsetThisSubBlock = (qNBlockSize == 1) ? rowOffsetThisSubBlock : 0;
-
-        uint32_t gmOffsetMaskRow;
-        uint32_t gmOffsetMaskColumn;
-        uint32_t maskColumn;
-        uint32_t addMaskUbOffset;
-        int64_t diagColLocal = triUp - static_cast<int64_t>(kvSStartIdx);
-        if (diagColLocal >= 0) {
-            uint32_t diagU = static_cast<uint32_t>(diagColLocal);
-            addMaskUbOffset = RoundDown(diagU, BLOCK_SIZE_IN_BYTE);
-            gmOffsetMaskRow = diagU - addMaskUbOffset;
-            gmOffsetMaskColumn = 0;
-            maskColumn = columnNum - addMaskUbOffset;
-        } else {
-            gmOffsetMaskRow = 0;
-            // A diagonal farther left than this Q tile masks every element.
-            // Use an equivalent in-range all-one triangle slice, including
-            // append writeback blocks far beyond the causal visible range.
-            gmOffsetMaskColumn =
-                static_cast<uint32_t>(AscendC::Std::min(-diagColLocal, static_cast<int64_t>(qSBlockSize)));
-            maskColumn = columnNum;
-            addMaskUbOffset = 0;
-        }
-        uint32_t maskColumnRound = RoundUp(maskColumn, BLOCK_SIZE_IN_BYTE);
-
-        int64_t offsetMask =
-            layoutMask.GetOffset(MatrixCoord(gmOffsetMaskRow + maskOffsetThisSubBlock, gmOffsetMaskColumn));
-        auto gMaskThisSubBlock = gMask[offsetMask];
-        auto layoutMaskThisSubBlock = layoutMask;
 
         uint32_t maxRowNumPerLoop = MAX_UB_S_ELEM_NUM / columnNumRound;
         uint32_t rowNumTile = RoundDown(maxRowNumPerLoop, FLOAT_BLOCK_SIZE);
@@ -690,22 +656,7 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
                 uint32_t rowOffsetIoGm = rowOffsetCurLoop + rowOffsetThisSubBlock;
                 uint32_t rowNumCurLoop =
                     (rowLoopIdx == rowLoopNum - 1) ? (rowActualThisSubBlock - rowOffsetCurLoop) : rowNumTile;
-                // loop 0 mask load before cross core sync
                 if (rowLoopIdx == 0) {
-                    // the token idx of the start token of the prologue part
-                    uint32_t proTokenIdx = rowOffsetCurLoop % tokenNumPerHeadThisSubBlock;
-                    // the token num of the prologue part
-                    uint32_t proTokenNum =
-                        Min(rowNumCurLoop, (tokenNumPerHeadThisSubBlock - proTokenIdx)) % tokenNumPerHeadThisSubBlock;
-                    // the token num of the epilogue part
-                    uint32_t integralHeadNum = (rowNumCurLoop - proTokenNum) / tokenNumPerHeadThisSubBlock;
-                    // the number of integral heads within a cycle
-                    uint32_t epiTokenNum = rowNumCurLoop - proTokenNum - integralHeadNum * tokenNumPerHeadThisSubBlock;
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
-                    CopyMaskGmToUb(gMaskThisSubBlock, maskColumn, maskColumnRound, maskStride,
-                                   tokenNumPerHeadThisSubBlock, proTokenIdx, proTokenNum, integralHeadNum, epiTokenNum,
-                                   false);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
                     Arch::CrossCoreWaitFlag(qkReady);
                 }
                 int64_t offsetInput = layoutInput.GetOffset(MatrixCoord(rowOffsetIoGm, 0));
@@ -722,47 +673,21 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
                 uint32_t rowNumCurLoop =
                     (delayedRowLoopIdx == rowLoopNum - 1) ? (rowActualThisSubBlock - rowOffsetCurLoop) : rowNumTile;
 
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
-                // EVENT_ID2 starts set; also wait for both unmasked P stores before mask conversion.
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
-                UpCastMask<half, ElementMask>(maskUbTensor16, maskUbTensor, rowNumCurLoop, columnNumRound);
-                UpCastMask<float, half>(maskUbTensor32, maskUbTensor16, rowNumCurLoop, columnNumRound);
-
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(pingpongFlag);
                 ScaleS((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
                 if constexpr (HAS_SOFTCAP_) {
                     ApplySoftcap((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound);
                 }
-                ApplyMask((pingpongFlag * MAX_UB_S_ELEM_NUM), rowNumCurLoop, columnNumRound, maskColumnRound,
-                          addMaskUbOffset);
-                // P and mask share UB: finish SubCoreCompute (CopyP + Set EVENT_ID0)
-                // before prefetching the next mask tile.
+                fa_forward::ApplyCausalMask(lsUbTensor[pingpongFlag * MAX_UB_S_ELEM_NUM], rowNumCurLoop,
+                                            columnNum, columnNumRound, diagS0,
+                                            rowOffsetThisSubBlock + rowOffsetCurLoop, qSBlockSize);
                 uint32_t rowOffsetIoGm = rowOffsetCurLoop + rowOffsetThisSubBlock;
                 int64_t offsetOutput = layoutOutput.GetOffset(MatrixCoord(rowOffsetIoGm, 0));
                 auto gOutputCurLoop = gOutput[offsetOutput];
                 auto layoutOutputCurLoop = layoutOutput.GetTileLayout(MatrixCoord(rowNumCurLoop, columnNum));
-                SubCoreCompute<true>(gOutputCurLoop, layoutOutputCurLoop, rowOffsetCurLoop, isFirstStackTile, 0,
+                SubCoreCompute<false>(gOutputCurLoop, layoutOutputCurLoop, rowOffsetCurLoop, isFirstStackTile, 0,
                                      (delayedRowLoopIdx == 0), (delayedRowLoopIdx == rowLoopNum - 1), columnNumRound,
                                      pingpongFlag, curStackTileMod, taskStateSlot, isSplitKV);
-                // next loop mask load (after P copy releases shared UB via EVENT_ID0)
-                if (rowLoopIdx < rowLoopNum) {
-                    uint32_t nextRowOffsetCurLoop = rowLoopIdx * rowNumTile;
-                    uint32_t nextRowNumCurLoop =
-                        (rowLoopIdx == rowLoopNum - 1) ? (rowActualThisSubBlock - nextRowOffsetCurLoop) : rowNumTile;
-                    uint32_t proTokenIdx = nextRowOffsetCurLoop % tokenNumPerHeadThisSubBlock;
-                    uint32_t proTokenNum = Min(nextRowNumCurLoop, (tokenNumPerHeadThisSubBlock - proTokenIdx)) %
-                                           tokenNumPerHeadThisSubBlock;
-                    uint32_t integralHeadNum = (nextRowNumCurLoop - proTokenNum) / tokenNumPerHeadThisSubBlock;
-                    uint32_t epiTokenNum =
-                        nextRowNumCurLoop - proTokenNum - integralHeadNum * tokenNumPerHeadThisSubBlock;
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
-                    CopyMaskGmToUb(gMaskThisSubBlock, maskColumn, maskColumnRound, maskStride,
-                                   tokenNumPerHeadThisSubBlock, proTokenIdx, proTokenNum, integralHeadNum, epiTokenNum,
-                                   false);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
-                }
             }
             if (rowLoopIdx < rowLoopNum) {
                 softmaxPingPongFlag++;
