@@ -526,6 +526,277 @@ def _flash_attn_backward_fake(
     )
 
 
+def _use_mxfp8(quant_mode, q, k, v, scales):
+    if quant_mode not in (None, "mxfp8", "mxfp8_512", "mxfp8_paired_q"):
+        raise ValueError("quant_mode must be None, 'mxfp8', 'mxfp8_512', or 'mxfp8_paired_q'")
+    e8m0 = getattr(torch, "float8_e8m0fnu", torch.uint8)
+    grouped = [x is not None and x.dtype in (torch.uint8, e8m0) for x in scales]
+    if quant_mode is None and not any(grouped):
+        return False
+    if not all(grouped) or any(t.dtype != torch.float8_e4m3fn for t in (q, k, v)):
+        raise ValueError("MXFP8 requires E4M3FN Q/K/V and three E8M0 (or uint8) group scales")
+    return True
+
+
+def _mx_scale_bytes(t):
+    t = t.view(torch.uint8)
+    # Pair loads require aligned adjacent bytes. clone also realigns an odd offset
+    # in an otherwise contiguous slice, for which contiguous() is a no-op.
+    if t.ndim < 2:
+        raise ValueError("MXFP8 scales must end with a pair of E8M0 values")
+    if (
+        t.storage_offset() % 2
+        or t.stride(-1) != 1
+        or t.stride(-2) != 2
+        or any(stride % 2 for stride in t.stride()[:-2])
+    ):
+        t = t.clone(memory_format=torch.contiguous_format)
+    return t
+
+
+@_torch_custom_op_wrapper(
+    "flash_attn_npu_3_950::_mxfp8_forward", mutates_args=(), device_types="npu"
+)
+def _mx_forward_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    qs: torch.Tensor,
+    ks: torch.Tensor,
+    vs: torch.Tensor,
+    cu_q: Optional[torch.Tensor],
+    lengths: Optional[torch.Tensor],
+    table: Optional[torch.Tensor],
+    plan: Optional[torch.Tensor],
+    scale: float,
+    causal: bool,
+    left: int,
+    right: int,
+    softcap: float,
+    splits: int,
+    return_lse: bool,
+    max_q: int,
+    cu_k: Optional[torch.Tensor],
+    used_q: Optional[torch.Tensor],
+    max_k: int,
+    outer_512: bool = False,
+    paired_q: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if paired_q:
+        forward = flash_attn_npu_3_950.mxfp8_fwd_paired_q
+    elif outer_512:
+        forward = flash_attn_npu_3_950.mxfp8_fwd_512
+    else:
+        forward = flash_attn_npu_3_950.mxfp8_fwd
+    return tuple(
+        forward(
+            q,
+            k,
+            v,
+            qs,
+            ks,
+            vs,
+            cu_q,
+            lengths,
+            table,
+            plan,
+            scale,
+            causal,
+            left,
+            right,
+            softcap,
+            splits,
+            return_lse,
+            max_q,
+            _LAYOUT_TND if cu_q is not None else _LAYOUT_BSND,
+            cu_k,
+            used_q,
+            max_k,
+        )
+    )
+
+
+@_torch_register_fake_wrapper("flash_attn_npu_3_950::_mxfp8_forward")
+def _mx_forward_fake(
+    q,
+    k,
+    v,
+    qs,
+    ks,
+    vs,
+    cu_q,
+    lengths,
+    table,
+    plan,
+    scale,
+    causal,
+    left,
+    right,
+    softcap,
+    splits,
+    return_lse,
+    max_q,
+    cu_k,
+    used_q,
+    max_k,
+    outer_512=False,
+    paired_q=False,
+):
+    lse_shape = (*q.shape[:-3], q.shape[-2], q.shape[-3]) if return_lse else (0,)
+    return q.new_empty(q.shape, dtype=torch.bfloat16), q.new_empty(lse_shape, dtype=torch.float32)
+
+
+@_torch_custom_op_wrapper(
+    "flash_attn_npu_3_950::_mxfp8_metadata",
+    mutates_args=("out",),
+    device_types="npu",
+    schema="(SymInt batch, SymInt max_q, SymInt max_k, SymInt hq, SymInt hk, SymInt d, "
+    "Tensor? lengths, Tensor? cu_q, SymInt? page_size, bool causal, SymInt left, "
+    "SymInt right, bool has_softcap, SymInt splits, Tensor(a!)? out, Tensor? cu_k, "
+    "Tensor? used_q) -> Tensor?",
+)
+def _mx_metadata_op(
+    batch,
+    max_q,
+    max_k,
+    hq,
+    hk,
+    d,
+    lengths,
+    cu_q,
+    page_size,
+    causal,
+    left,
+    right,
+    has_softcap,
+    splits,
+    out,
+    cu_k,
+    used_q,
+):
+    md = flash_attn_npu_3_950.mxfp8_get_scheduler_metadata(
+        batch,
+        max_q,
+        max_k,
+        hq,
+        hk,
+        d,
+        lengths,
+        d,
+        cu_q,
+        page_size,
+        None,
+        causal,
+        left,
+        right,
+        has_softcap,
+        splits,
+        out,
+        _LAYOUT_TND if cu_q is not None else _LAYOUT_BSND,
+        cu_k,
+        used_q,
+    )
+    return md if out is None else None
+
+
+@_torch_register_fake_wrapper("flash_attn_npu_3_950::_mxfp8_metadata")
+def _mx_metadata_fake(
+    batch,
+    max_q,
+    max_k,
+    hq,
+    hk,
+    d,
+    lengths,
+    cu_q,
+    page_size,
+    causal,
+    left,
+    right,
+    has_softcap,
+    splits,
+    out,
+    cu_k,
+    used_q,
+):
+    if out is not None:
+        return None
+    blocks = torch.library.get_ctx().new_dynamic_size()
+    anchor = lengths if lengths is not None else cu_k
+    return anchor.new_empty((blocks, 32), dtype=torch.uint8)
+
+
+def _mx_forward(
+    q,
+    k,
+    v,
+    scales,
+    *,
+    lengths,
+    cu_q,
+    max_q,
+    max_k,
+    softmax_scale,
+    causal,
+    window_size,
+    softcap,
+    num_splits,
+    scheduler_metadata,
+    return_lse,
+    qv,
+    attention_chunk,
+    pack_gqa,
+    sm_margin,
+    page_table=None,
+    cu_k=None,
+    used_q=None,
+    outer_512=False,
+    paired_q=False,
+):
+    if qv is not None or attention_chunk or pack_gqa or sm_margin:
+        raise ValueError("MXFP8 does not support qv, attention_chunk, pack_gqa or sm_margin")
+    if q.ndim != (4 if cu_q is None else 3):
+        raise ValueError("MXFP8 expects a BSND query or a TND query with cu_seqlens_q")
+    if max_q is None:
+        raise ValueError("MXFP8 packed queries require max_seqlen_q")
+    if scheduler_metadata is not None and (
+        scheduler_metadata.ndim != 2 or scheduler_metadata.size(1) != 32
+    ):
+        raise ValueError("use get_scheduler_metadata(..., quant_mode='mxfp8') for MXFP8")
+    if scheduler_metadata is not None and isinstance(lengths, int):
+        lengths = None
+    if scheduler_metadata is None and lengths is None and cu_k is None:
+        if cu_q is not None or page_table is not None:
+            raise ValueError("packed or paged MXFP8 requires cache_seqlens or cu_seqlens_k")
+        lengths = k.shape[1]
+    if isinstance(lengths, int):
+        batch = q.shape[0] if cu_q is None else cu_q.numel() - 1
+        lengths = torch.full((batch,), lengths, dtype=torch.int32, device=q.device)
+    out, lse = _mx_forward_op(
+        q,
+        k,
+        v,
+        *map(_mx_scale_bytes, scales),
+        cu_q,
+        lengths,
+        _maybe_contiguous(page_table),
+        scheduler_metadata,
+        q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale,
+        causal,
+        *window_size,
+        softcap,
+        num_splits,
+        return_lse,
+        max_q,
+        cu_k,
+        used_q,
+        max_k,
+        outer_512,
+        paired_q,
+    )
+    return (out, lse) if return_lse else out
+
+
 @_torch_custom_op_wrapper(
     "flash_attn_npu_3_950::_get_scheduler_metadata",
     mutates_args=(),
@@ -663,8 +934,8 @@ def get_scheduler_metadata(
     num_heads_q,
     num_heads_kv,
     headdim,
-    cache_seqlens: torch.Tensor,
-    qkv_dtype=torch.bfloat16,
+    cache_seqlens: Optional[torch.Tensor] = None,
+    qkv_dtype=None,
     headdim_v=None,
     kv_dtype=None,
     cu_seqlens_q: Optional[torch.Tensor] = None,
@@ -682,10 +953,21 @@ def get_scheduler_metadata(
     *,
     out=None,
     plan_on_device=False,
+    quant_mode=None,
+    cu_seqlens_k=None,
+    seqused_q=None,
 ):
     """Precompute scheduler metadata (tiling + kvCum) on Ascend 950.
 
-    The signature matches the upstream flash-attention FA3
+    All MXFP8 modes, including "mxfp8_paired_q", share the same scheduler metadata.
+    The returned uint8 tensor can be cloned, copied, or refreshed on the
+    current stream with out=metadata.
+    Packed KV with physical padding uses cu_seqlens_k for offsets and
+    cache_seqlens for live lengths. seqused_q optionally shortens packed Q.
+    A prepared MX plan owns its lengths and split count. Each forward call
+    supplies the softmax scale, mask and softcap.
+
+    The base signature matches the upstream flash-attention FA3
     ``get_scheduler_metadata`` and the 910 V3 implementation. The returned NPU
     byte tensor can be passed to ``flash_attn_with_kvcache`` through its
     ``scheduler_metadata`` argument to avoid per-call host tiling and H2D/D2H
@@ -714,6 +996,49 @@ def get_scheduler_metadata(
     """
     if getattr(out, "_device_fd_key", None) is not None:
         raise ValueError("refresh device FlashDecode metadata with prepare_fd_metadata")
+    if quant_mode not in (None, "mxfp8", "mxfp8_512", "mxfp8_paired_q"):
+        raise ValueError("quant_mode must be None, 'mxfp8', 'mxfp8_512', or 'mxfp8_paired_q'")
+    if quant_mode is not None:
+        if (
+            qkv_dtype not in (None, torch.float8_e4m3fn)
+            or kv_dtype not in (None, torch.float8_e4m3fn)
+            or headdim_v not in (None, headdim)
+        ):
+            raise ValueError("MXFP8 requires E4M3FN and equal Q/K/V head dimensions")
+        if (
+            cu_seqlens_k_new is not None
+            or max_seqlen_k_new
+            or cache_leftpad is not None
+            or attention_chunk
+            or pack_gqa
+            or sm_margin
+        ):
+            raise ValueError("unsupported MXFP8 scheduler option")
+        if cache_seqlens is None and cu_seqlens_k is None:
+            raise ValueError("MXFP8 requires cache_seqlens or cu_seqlens_k")
+        md = _mx_metadata_op(
+            batch_size,
+            max_seqlen_q,
+            max_seqlen_k,
+            num_heads_q,
+            num_heads_kv,
+            headdim,
+            cache_seqlens,
+            cu_seqlens_q,
+            page_size,
+            causal,
+            *window_size,
+            has_softcap,
+            num_splits,
+            out,
+            cu_seqlens_k,
+            seqused_q,
+        )
+        return md if out is None else out
+    if cu_seqlens_k is not None or seqused_q is not None:
+        raise ValueError("cu_seqlens_k and seqused_q require an MXFP8 quant_mode")
+    if qkv_dtype is None:
+        qkv_dtype = torch.bfloat16
     cache_seqlens = _maybe_contiguous(cache_seqlens)
     cu_seqlens_q = _maybe_contiguous(cu_seqlens_q)
     if headdim_v is None:
@@ -1381,12 +1706,44 @@ def flash_attn_func(
     window_size=(-1, -1),
     attention_chunk=0,
     softcap=0.0,
-    num_splits=1,
+    num_splits=None,
     pack_gqa=None,
     deterministic=False,
     sm_margin=0,
     return_attn_probs=False,
+    *,
+    quant_mode=None,
+    scheduler_metadata=None,
 ):
+    scales = (q_descale, k_descale, v_descale)
+    if _use_mxfp8(quant_mode, q, k, v, scales):
+        return _mx_forward(
+            q,
+            k,
+            v,
+            scales,
+            lengths=None,
+            cu_q=None,
+            max_q=q.size(1),
+            max_k=k.size(1),
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            softcap=softcap,
+            num_splits=0 if num_splits is None else num_splits,
+            scheduler_metadata=scheduler_metadata,
+            return_lse=return_attn_probs,
+            qv=qv,
+            attention_chunk=attention_chunk,
+            pack_gqa=pack_gqa,
+            sm_margin=sm_margin,
+            outer_512=quant_mode == "mxfp8_512",
+            paired_q=quant_mode == "mxfp8_paired_q",
+        )
+    if scheduler_metadata is not None:
+        raise ValueError("explicit metadata on this entry requires MXFP8")
+    if num_splits is None:
+        num_splits = 1
     return FlashAttnFunc.apply(
         q,
         k,
@@ -1428,12 +1785,46 @@ def flash_attn_varlen_func(
     window_size=(-1, -1),
     attention_chunk=0,
     softcap=0.0,
-    num_splits=1,
+    num_splits=None,
     pack_gqa=None,
     deterministic=False,
     sm_margin=0,
     return_attn_probs=False,
+    *,
+    quant_mode=None,
+    scheduler_metadata=None,
 ):
+    scales = (q_descale, k_descale, v_descale)
+    if _use_mxfp8(quant_mode, q, k, v, scales):
+        return _mx_forward(
+            q,
+            k,
+            v,
+            scales,
+            lengths=seqused_k,
+            cu_q=cu_seqlens_q,
+            cu_k=cu_seqlens_k,
+            used_q=seqused_q,
+            max_q=max_seqlen_q,
+            max_k=max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            softcap=softcap,
+            num_splits=0 if num_splits is None else num_splits,
+            scheduler_metadata=scheduler_metadata,
+            return_lse=return_attn_probs,
+            qv=qv,
+            attention_chunk=attention_chunk,
+            pack_gqa=pack_gqa,
+            sm_margin=sm_margin,
+            outer_512=quant_mode == "mxfp8_512",
+            paired_q=quant_mode == "mxfp8_paired_q",
+        )
+    if scheduler_metadata is not None:
+        raise ValueError("explicit metadata on this entry requires MXFP8")
+    if num_splits is None:
+        num_splits = 1
     return FlashAttnVarlenFunc.apply(
         q,
         k,
@@ -1493,6 +1884,8 @@ def flash_attn_with_kvcache(
     pack_gqa=None,
     sm_margin=0,
     return_softmax_lse=False,
+    *,
+    quant_mode=None,
 ):
     """
     On Ascend 950, BF16 Q can attend to a paged E4M3FN cache with Dqk=Dv=192
@@ -1593,6 +1986,61 @@ def flash_attn_with_kvcache(
             logsumexp of each row of the matrix QK^T * scaling (e.g., log of the softmax
             normalization factor).
     """
+    scales = (q_descale, k_descale, v_descale)
+    if _use_mxfp8(quant_mode, q, k_cache, v_cache, scales):
+        if any(
+            x is not None
+            for x in (
+                k,
+                v,
+                rotary_cos,
+                rotary_sin,
+                rotary_seqlens,
+                cache_batch_idx,
+                cache_leftpad,
+                cu_seqlens_k_new,
+            )
+        ):
+            raise ValueError(
+                "MXFP8 cache attention supports read-only KV without rotary or remapping"
+            )
+        max_k = (
+            page_table.size(1) * k_cache.size(1)
+            if page_table is not None
+            else k_cache.size(0)
+            if cu_seqlens_q is not None
+            else k_cache.size(1)
+        )
+        return _mx_forward(
+            q,
+            k_cache,
+            v_cache,
+            scales,
+            lengths=cache_seqlens,
+            cu_q=cu_seqlens_q,
+            max_q=max_seqlen_q if cu_seqlens_q is not None else q.size(1),
+            max_k=max_k,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            softcap=softcap,
+            num_splits=num_splits,
+            scheduler_metadata=scheduler_metadata,
+            return_lse=return_softmax_lse,
+            qv=qv,
+            attention_chunk=attention_chunk,
+            pack_gqa=pack_gqa,
+            sm_margin=sm_margin,
+            page_table=page_table,
+            outer_512=quant_mode == "mxfp8_512",
+            paired_q=quant_mode == "mxfp8_paired_q",
+        )
+    if (
+        scheduler_metadata is not None
+        and scheduler_metadata.ndim == 2
+        and scheduler_metadata.size(1) == 32
+    ):
+        raise ValueError("MXFP8 metadata requires MXFP8 Q/K/V and group scales")
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
 

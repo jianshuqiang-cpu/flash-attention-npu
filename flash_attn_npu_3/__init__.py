@@ -34,6 +34,7 @@ if is_ascend910():
         get_scheduler_metadata as get_scheduler_metadata,
     )
 elif is_ascend950():
+    from .mxfp8 import quantize_mxfp8 as quantize_mxfp8
     from .flash_attn_npu_interface_950 import (
         copy_scheduler_metadata_ as copy_scheduler_metadata_,
         flash_attn_combine as flash_attn_combine,

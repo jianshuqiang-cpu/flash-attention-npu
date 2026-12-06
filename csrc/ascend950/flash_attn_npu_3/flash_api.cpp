@@ -711,9 +711,12 @@ static std::pair<at::Tensor, std::array<int64_t, 4>> PrepareMixedTiling(
     return {bytes, launch};
 }
 
+void RegisterMxfp8(pybind11::module_& m);
+
 PYBIND11_MODULE(flash_attn_npu_3_950, m)
 {
     fa3_profile::RegisterProfilingCallback();
+    RegisterMxfp8(m);
     m.doc() = "FlashAttention v3 — Ascend 950 backend";
     m.def("fwd", &mha_fwd, "Forward pass, with KV-cache (Ascend 950)",
           py::arg("q"), py::arg("k"), py::arg("v"), py::arg("k_new"),

@@ -408,6 +408,8 @@ def flash_attn_varlen_func(
 
 ### FlashAttention v3
 
+Ascend 950 的三个前向接口支持 MXFP8，head dimension 可取 128 或 192。传入 E4M3FN 格式的 Q/K/V、三组 E8M0 scale 和 `quant_mode="mxfp8"` 即可使用，也可传入预先生成的 metadata。[数据布局、调用示例与 metadata 复用](csrc/ascend950/flash_attn_npu_3/mxfp8/README.md)
+
 #### flash_attn_with_kvcache
 
 ```python
@@ -493,7 +495,7 @@ def flash_attn_with_kvcache(
 
     约束：
         - 1 <= headdim <= 256。
-        - FP8_E4M3FN 要求 Q/K/V 的 headdim 均为 128。
+        - 普通 FP8_E4M3FN 要求 Q/K/V 的 headdim 均为 128。
         - nheads % nheads_k == 0。
         - dtype 支持 float16 / bfloat16 / FP8_E4M3FN（仅 Ascend 950）；Q、K、V 的 dtype 必须一致。
         - Q、K、V 的最后一维必须连续（stride(-1) == 1）。
@@ -572,7 +574,7 @@ def flash_attn_func(
 
     约束：
         - 1 <= headdim <= 256。
-        - FP8_E4M3FN 要求 Q/K/V 的 headdim 均为 128，仅支持前向。
+        - 普通 FP8_E4M3FN 要求 Q/K/V 的 headdim 均为 128，仅支持前向。
         - nheads % nheads_k == 0。
         - dtype 支持 float16 / bfloat16 / FP8_E4M3FN（仅 Ascend 950）；Q、K、V 的 dtype 必须一致。
         - Q、K、V 的最后一维必须连续（stride(-1) == 1）。
@@ -651,7 +653,7 @@ def flash_attn_varlen_func(
 
     约束：
         - 1 <= headdim <= 256。
-        - FP8_E4M3FN 要求 Q/K/V 的 headdim 均为 128，仅支持前向。
+        - 普通 FP8_E4M3FN 要求 Q/K/V 的 headdim 均为 128，仅支持前向。
         - nheads % nheads_k == 0。
         - dtype 支持 float16 / bfloat16 / FP8_E4M3FN（仅 Ascend 950）；Q、K、V 的 dtype 必须一致。
         - Q、K、V 的最后一维必须连续（stride(-1) == 1）。

@@ -2,6 +2,7 @@
 # Modified by Minghua Shen, 2026.
 
 import os
+from pathlib import Path
 import glob
 import importlib.util
 import re
@@ -480,6 +481,9 @@ class BishengBuildExt(build_ext):
             "fwd_resource_plan.h",
             "fwd_tiling_policy.h",
             "tiling.cpp",
+            "mxfp8/metadata.hpp",
+            "mxfp8/fusion_schedule.hpp",
+            "mxfp8/abi.h",
         ):
             header = os.path.join(src_dir, name)
             if os.path.exists(header):
@@ -569,6 +573,20 @@ class BishengBuildExt(build_ext):
         def compile_one(task):
             ext_name, src, obj = task
             _compiler, compile_common, _la, _lf = toolchains[ext_name]
+            if ext_name == "flash_attn_npu_3_950" and os.path.basename(src) == "host.cpp":
+                # The MX host uses PyTorch's host ABI. Its ASC launch stubs live in kernel.cpp.
+                compile_common = [
+                    flag
+                    for flag in compile_common
+                    if flag not in ("-x", "asc") and not flag.startswith(("--npu-arch", "--cce-"))
+                ]
+            if ext_name == "flash_attn_npu_3_950" and src.endswith("/mxfp8/kernel.cpp"):
+                toolkit = os.getenv("ASCEND_TOOLKIT_HOME") or os.getenv("ASCEND_HOME_PATH", "/usr/local/Ascend")
+                opp = Path(os.getenv("ASCEND_OPP_PATH") or os.path.join(toolkit, "opp"))
+                device = opp / "built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc"
+                fia = device / "fused_infer_attention_score/op_kernel/arch35"
+                if (fia / "fia_kernel_fullquant_mx.h").is_file():
+                    compile_common = [*compile_common, "-DFA3_HAS_FIA_MX_LAYOUT", f"-I{fia}", f"-I{device / 'common'}"]
             depfile = obj + ".d"
             cmdhash_file = obj + ".cmdhash"
             if not force and _obj_is_fresh(obj, src, depfile, cmdhash_file, compile_common):
@@ -753,6 +771,10 @@ src_ascend950_v3.append(os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3"
 src_ascend950_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "combine_kernel.cpp"), recursive=True
 )
+src_ascend950_v3 += [
+    os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3/mxfp8", name)
+    for name in ("host.cpp", "kernel.cpp")
+]
 src_ascend910_v4 = glob.glob(
     os.path.join(this_dir, "csrc/ascend910/flash_attn_npu_4", "flash_api.cpp"), recursive=True
 )

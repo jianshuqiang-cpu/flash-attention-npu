@@ -418,6 +418,8 @@ def flash_attn_varlen_func(
 
 ### FlashAttention v3
 
+Ascend 950 supports MXFP8 forward attention with head dimension 128 or 192. Pass E4M3FN Q/K/V, their E8M0 group scales, and `quant_mode="mxfp8"`. All three forward interfaces accept prepared MXFP8 scheduler metadata. [Layouts, example and metadata reuse](csrc/ascend950/flash_attn_npu_3/mxfp8/README.md)
+
 #### flash_attn_with_kvcache
 
 ```python
@@ -504,7 +506,7 @@ def flash_attn_with_kvcache(
 
     Constraints:
         - 1 <= headdim <= 256.
-        - FP8_E4M3FN requires Q/K/V headdim=128.
+        - Ordinary FP8_E4M3FN requires Q/K/V headdim=128.
         - nheads % nheads_k == 0.
         - dtype: float16 / bfloat16 / FP8_E4M3FN (Ascend 950 only); Q, K, V must share the same dtype.
         - Q, K, V must have contiguous last dimension (stride(-1) == 1).
@@ -585,7 +587,7 @@ def flash_attn_func(
 
     Constraints:
         - 1 <= headdim <= 256.
-        - FP8_E4M3FN requires Q/K/V headdim=128 and supports forward only.
+        - Ordinary FP8_E4M3FN requires Q/K/V headdim=128 and supports forward only.
         - nheads % nheads_k == 0.
         - dtype: float16 / bfloat16 / FP8_E4M3FN (Ascend 950 only); Q, K, V must share the same dtype.
         - Q, K, V must have contiguous last dimension (stride(-1) == 1).
@@ -665,7 +667,7 @@ def flash_attn_varlen_func(
 
     Constraints:
         - 1 <= headdim <= 256.
-        - FP8_E4M3FN requires Q/K/V headdim=128 and supports forward only.
+        - Ordinary FP8_E4M3FN requires Q/K/V headdim=128 and supports forward only.
         - nheads % nheads_k == 0.
         - dtype: float16 / bfloat16 / FP8_E4M3FN (Ascend 950 only); Q, K, V must share the same dtype.
         - Q, K, V must have contiguous last dimension (stride(-1) == 1).
