@@ -281,52 +281,21 @@ __aicore__ inline void PublishMxScales(uint32_t firstSlot, uint32_t tiles, uint3
 }
 #endif
 
-// Visible KV interval of one Q tile on ORIGINAL global key coordinates
-// (window center = q + klen - qlen, both endpoints inclusive; negative side
-// unbounded; causal is right = 0). Both AIC and AIV must use exactly this.
-__aicore__ inline void VisibleKvRange(int32_t qblock, int32_t rows, int32_t qlen, int32_t klen, bool masked,
-                                      int64_t windowLeft, int64_t windowRight, uint32_t* lo, uint32_t* hi)
-{
-    int64_t loVis = 0;
-    int64_t hiVis = klen;
-    if (masked) {
-        const int64_t firstCenter = static_cast<int64_t>(qblock) * 128 + klen - qlen;
-        const int64_t lastCenter = firstCenter + rows - 1;
-        if (windowLeft >= 0) {
-            loVis = (windowLeft >= firstCenter) ? 0 : (firstCenter - windowLeft);
-            if (loVis < 0) {
-                loVis = 0;
-            }
-        }
-        if (windowRight >= 0) {
-            hiVis = (windowRight >= klen - lastCenter) ? klen : (lastCenter + windowRight + 1);
-            if (hiVis < 0) {
-                hiVis = 0;
-            } else if (hiVis > klen) {
-                hiVis = klen;
-            }
-        }
-    }
-    *lo = static_cast<uint32_t>(loVis);
-    *hi = static_cast<uint32_t>(hiVis);
-}
-
 // Tile-aligned KV loop range for one (task, split): visible interval intersected
 // with the split tile delimiters. Returns the tile count (0 = empty task).
-__aicore__ inline uint32_t TaskKvRange(int32_t qblock, int32_t rows, int32_t qlen, int32_t klen, bool masked,
+__aicore__ inline uint32_t TaskKvRange(int32_t qblock, int32_t rows, int32_t qlen, int32_t klen,
                                        int64_t windowLeft, int64_t windowRight, bool splitMode, uint32_t split,
                                        uint32_t numSplits, uint32_t tKv, uint64_t splitDescAddr, uint32_t* kvLo,
                                        uint32_t* kvHi)
 {
-    uint32_t loVis, hiVis;
-    VisibleKvRange(qblock, rows, qlen, klen, masked, windowLeft, windowRight, &loVis, &hiVis);
-    if (loVis >= hiVis) {
+    const auto visible = MxVisibleKeys(qblock * kQBlockRows, rows, qlen, klen, windowLeft, windowRight);
+    if (visible.begin >= visible.end) {
         *kvLo = 0;
         *kvHi = 0;
         return 0;
     }
-    uint32_t loTile = loVis / 128;
-    uint32_t hiTile = (hiVis + 127) / 128;
+    uint32_t loTile = visible.begin / kKvBlockRows;
+    uint32_t hiTile = (visible.end + kKvBlockRows - 1) / kKvBlockRows;
     if (splitMode) {
         const uint64_t addr = splitDescAddr + split * sizeof(Mxfp8SplitDescriptor);
         const uint32_t begin = MX_READ_FIELD(Mxfp8SplitDescriptor, kv_begin, addr);
@@ -1038,7 +1007,6 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
     const bool softcap = args.has_softcap;
     const int64_t windowLeft = args.window_left;
     const int64_t windowRight = args.window_right;
-    const bool masked = args.causal || windowLeft >= 0 || windowRight >= 0;
     const float softmaxScale = args.softmax_scale;
 
     // The metadata producer and both readers share the fixed layout in abi.h.
@@ -1153,7 +1121,7 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
         const uint32_t tKv = (static_cast<uint32_t>(klen) + 127) / 128;
         uint32_t kvLo = 0;
         uint32_t kvHi = 0;
-        const uint32_t tileCount = TaskKvRange(qblock, rows, qlen, klen, masked, windowLeft, windowRight, splitMode,
+        const uint32_t tileCount = TaskKvRange(qblock, rows, qlen, klen, windowLeft, windowRight, splitMode,
                                                split, splits, tKv, splitDescAddr, &kvLo, &kvHi);
 
         if (tileCount == 0) {
@@ -1303,7 +1271,7 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
         const uint32_t tKv = (static_cast<uint32_t>(klen) + 127) / 128;
         uint32_t kvLo = 0;
         uint32_t kvHi = 0;
-        const uint32_t tileCount = TaskKvRange(qblock, rows, qlen, klen, masked, windowLeft, windowRight, splitMode,
+        const uint32_t tileCount = TaskKvRange(qblock, rows, qlen, klen, windowLeft, windowRight, splitMode,
                                                split, splits, tKv, splitDescAddr, &kvLo, &kvHi);
         if (tileCount == 0) {
             WriteEmptyOutputs(args, qstartPhys, seq, qblock, head, sub, validRows, tnd, oRowStride, dimV, qHeads,

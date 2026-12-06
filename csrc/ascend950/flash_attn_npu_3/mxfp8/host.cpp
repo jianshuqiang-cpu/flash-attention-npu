@@ -171,12 +171,23 @@ void ValidateQkScale(const at::Tensor& scale, const at::Tensor& data, const char
     }
 }
 
-// Short auto-decode reserves space for the planner to split long caches.
-uint32_t SplitCapacity(uint32_t requested, uint32_t maxQ, uint32_t cores)
+// A finite window bounds the union of visible keys across a short query.
+// Include up to one page of alignment padding before deciding the workspace
+// and launch sequence. Forced splits always retain their original capacity.
+uint32_t SplitCapacity(uint32_t requested, uint32_t maxQ, uint32_t cores, int64_t left, int64_t right)
 {
     if (requested != 0)
         return requested;
-    return maxQ <= kDecodeMaxQ ? std::min(fa_mxfp8::kAutoSplits, cores) : 1;
+    if (maxQ > kDecodeMaxQ)
+        return 1;
+    if (left >= 0 && right >= 0) {
+        constexpr uint64_t page = fa_mxfp8::kKvBlockRows;
+        const uint64_t paddedWindow = static_cast<uint64_t>(left) + right + maxQ + page - 1;
+        if (CeilDiv64(paddedWindow, page) < fa_mxfp8::kMinAutoSplitTiles) {
+            return 1;
+        }
+    }
+    return std::min(fa_mxfp8::kAutoSplits, cores);
 }
 
 FwdGeometry ParseAndValidate(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const at::Tensor& qScale,
@@ -365,7 +376,7 @@ FwdGeometry ParseAndValidate(const at::Tensor& q, const at::Tensor& k, const at:
     g.hasSoftcap = softcap > 0.0;
     g.numSplits = static_cast<uint32_t>(numSplits);
     if (!schedulerMetadata)
-        g.splitCapacity = SplitCapacity(g.numSplits, g.qCapacity, blockDim);
+        g.splitCapacity = SplitCapacity(g.numSplits, g.qCapacity, blockDim, g.windowLeft, g.windowRight);
     TORCH_CHECK(g.numSplits <= g.splitCapacity, "FA3 MXFP8: num_splits exceeds the prepared plan capacity");
     g.returnLse = returnLse;
     g.softmaxScale = softmaxScale;
@@ -549,7 +560,9 @@ at::Tensor mxfp8_get_scheduler_metadata(int64_t batchSize, int64_t maxSeqlenQ, i
                 "FA3 MXFP8: num_splits must be in [0, device_core_count]");
 
     const uint32_t batch = static_cast<uint32_t>(batchSize);
-    const uint32_t splitCapacity = SplitCapacity(numSplits, maxSeqlenQ, blockDim);
+    const int64_t left = windowLeft < 0 ? -1 : std::min(windowLeft, kIndexLimit);
+    const int64_t right = causal ? 0 : (windowRight < 0 ? -1 : std::min(windowRight, kIndexLimit));
+    const uint32_t splitCapacity = SplitCapacity(numSplits, maxSeqlenQ, blockDim, left, right);
     const uint64_t legacyBytes = Mxfp8MetadataBytes(batch, splitCapacity);
     const bool prefill = headDim == 128 && maxSeqlenQ >= kQBlockRows && numSplits <= 1 && !hasSoftcap &&
                          windowLeft < 0 && (causal || windowRight < 0);
@@ -591,8 +604,8 @@ at::Tensor mxfp8_get_scheduler_metadata(int64_t batchSize, int64_t maxSeqlenQ, i
     g.packed = packed;
     g.causal = causal;
     g.hasSoftcap = hasSoftcap;
-    g.windowLeft = windowLeft < 0 ? -1 : std::min(windowLeft, kIndexLimit);
-    g.windowRight = causal ? 0 : (windowRight < 0 ? -1 : std::min(windowRight, kIndexLimit));
+    g.windowLeft = left;
+    g.windowRight = right;
     g.isLocal = g.windowLeft >= 0 || (!causal && g.windowRight >= 0);
     g.numSplits = static_cast<uint32_t>(numSplits);
     g.layout = static_cast<uint32_t>(layout);

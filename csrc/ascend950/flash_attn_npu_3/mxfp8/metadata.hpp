@@ -109,6 +109,7 @@ struct ScanResult {
     uint32_t maxLiveQ = 0;
     uint64_t totalQBlocks = 0; // live Q-block count across the batch
     uint64_t totalKvTiles = 0; // live KV tile count across the batch
+    uint32_t maxWindowTiles = 0; // the visible pages of the largest short query
     uint64_t vscaleChunks = 0; // cumulative 64-token V-scale chunks
     uint64_t kvSum = 0;        // cumulative physical KV tokens
     uint64_t qLiveTotal = 0;   // physical Q span across the batch
@@ -201,6 +202,13 @@ ScanResult Scan(const Mxfp8MetadataArgs* a)
         r.vscaleChunks += MxCeilDiv(seq.kvSpan, kVGroupTokens);
         r.kvSum += seq.kvSpan;
         r.totalKvTiles += KvTiles(seq.kvLength);
+        if (a->is_local && seq.qLength <= kDecodeMaxQ && a->workspace_splits > 1 && requested == 0) {
+            const auto visible = MxVisibleKeys(0, seq.qLength, seq.qLength, seq.kvLength,
+                                              a->window_left, a->window_right);
+            if (visible.begin < visible.end) {
+                r.maxWindowTiles = std::max(r.maxWindowTiles, KvTiles(visible.end) - visible.begin / kKvBlockRows);
+            }
+        }
         r.maxLiveQ = std::max(r.maxLiveQ, seq.qLength);
     }
     if (!r.ok)
@@ -213,11 +221,12 @@ ScanResult Scan(const Mxfp8MetadataArgs* a)
 
     // ---- effective splits ----
     uint32_t eff = 1;
+    const uint64_t splitTiles = a->is_local ? r.maxWindowTiles : r.totalKvTiles;
     if (requested >= 2) {
         eff = requested; // forced: preserved verbatim, never clamped by tiles
     } else if (requested == 0 && a->workspace_splits >= 2 && r.maxLiveQ > 0 && r.maxLiveQ <= kDecodeMaxQ &&
-               r.totalKvTiles >= 16) {
-        eff = static_cast<uint32_t>(std::min<uint64_t>(kAutoSplits, r.totalKvTiles));
+               splitTiles >= kMinAutoSplitTiles) {
+        eff = a->workspace_splits;
     } else {
         eff = 1;
     }

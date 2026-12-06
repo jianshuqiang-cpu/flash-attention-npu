@@ -33,6 +33,7 @@ constexpr uint32_t kGroupD = 32;         // MX group size along D
 constexpr uint32_t kVGroupTokens = 64;   // tokens per pair of V-scale groups
 constexpr uint32_t kDecodeMaxQ = 16;     // auto split only below this live Q
 constexpr uint32_t kAutoSplits = 8;      // auto (num_splits=0) picks at most this
+constexpr uint32_t kMinAutoSplitTiles = 2 * kAutoSplits;
 
 // Format/mode codes.
 constexpr uint32_t kModeMxfp8Fwd = 1;
@@ -55,6 +56,32 @@ FA3_MX_CONSTEXPR uint64_t AlignUp64(uint64_t v, uint64_t a)
 FA3_MX_CONSTEXPR uint64_t CeilDiv64(uint64_t a, uint64_t b)
 {
     return (a + b - 1) / b;
+}
+
+struct MxKeyRange {
+    uint32_t begin;
+    uint32_t end;
+};
+
+// The query is aligned to the end of the KV sequence. Bounds are in tokens
+// and the end is exclusive. Causal callers normalize windowRight to zero.
+FA3_MX_CONSTEXPR MxKeyRange MxVisibleKeys(uint32_t queryStart, uint32_t rows, uint32_t qLen, uint32_t kvLen,
+                                      int64_t windowLeft, int64_t windowRight)
+{
+    if (rows == 0) {
+        return {0, 0};
+    }
+    const int64_t center = static_cast<int64_t>(queryStart) + kvLen - qLen;
+    const int64_t first = windowLeft < 0 || windowLeft >= center ? 0 : center - windowLeft;
+    int64_t last = kvLen;
+    if (windowRight >= 0) {
+        const int64_t lastCenter = center + rows - 1;
+        if (windowRight < kvLen - lastCenter) {
+            last = lastCenter + windowRight + 1;
+            last = last < 0 ? 0 : (last > kvLen ? kvLen : last);
+        }
+    }
+    return {static_cast<uint32_t>(first), static_cast<uint32_t>(last)};
 }
 
 // ---------------------------------------------------------------------------
