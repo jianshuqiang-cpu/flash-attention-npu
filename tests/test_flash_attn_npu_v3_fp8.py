@@ -359,7 +359,8 @@ def run_case(
         layouts = []
 
         def capture(*args, **kwargs):
-            layouts.append(args[-1])
+            # The pybind binding has launch options after layout.
+            layouts.append(kwargs["layout"] if "layout" in kwargs else args[35])
             return forward(*args, **kwargs)
 
         with pytest.MonkeyPatch.context() as monkeypatch:

@@ -49,6 +49,8 @@ out, lse = flash_attn_func(
 
 省略 `scheduler_metadata` 时，FA3 在当前 NPU 流上用 AICPU 读取长度并生成计划。显式计划是连续的 `uint8` 张量，包含每条序列的起点、有效长度、V scale 起点、任务分配和分片合并信息，可以 `clone()` 或 `copy_()` 后复用。显式计划也记录分片容量，前向可以省略 `num_splits`。长度改变时，用相同的静态配置和新长度再次调用 `get_scheduler_metadata(..., out=md)`，即可保留图捕获时的地址。打包序列有填充时，传入 `cu_seqlens_k` 表示物理起点，`cache_seqlens` 表示有效 KV 行数，`seqused_q` 表示有效 Q 行数。建表后前向直接读取计划中的有效长度。设备侧长度检查失败时，新建计划的前向返回零输出和正无穷 LSE。原地刷新失败时会保留上次有效计划。
 
+分页缓存的 `flash_attn_with_kvcache_lean` 也接受已准备好的 MXFP8 metadata 和三组 scale。自动分片按滑窗内实际可见的 KV 页数选择。静态窗宽已经能确定无需分片时，新计划只分配一个分片的容量，前向直接写回 O 和可选 LSE。
+
 FA3 在原生 Cube/Vector kernel 中采用 FIA 全 MXFP8 Prefill 的 P 计算，内部 `quant_scale_p=1`。QK、归一化和、PV 累加与分片合并使用 FP32，P 以 E4M3FN 参与 PV。输出归一化直接用分子除以分母，最终 BF16 对恰在中点的值向远离零的方向舍入。[矩阵流水](kernel.cpp) · [P 量化](vector_exact.hpp) · [AICPU 调度](metadata.hpp) · [数值与图测试](../../../../tests/test_flash_attn_npu_v3_mxfp8.py)
 
 ## 512-token 外层分块

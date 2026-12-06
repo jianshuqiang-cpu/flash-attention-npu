@@ -562,7 +562,14 @@ at::Tensor mxfp8_get_scheduler_metadata(int64_t batchSize, int64_t maxSeqlenQ, i
     const uint32_t batch = static_cast<uint32_t>(batchSize);
     const int64_t left = windowLeft < 0 ? -1 : std::min(windowLeft, kIndexLimit);
     const int64_t right = causal ? 0 : (windowRight < 0 ? -1 : std::min(windowRight, kIndexLimit));
-    const uint32_t splitCapacity = SplitCapacity(numSplits, maxSeqlenQ, blockDim, left, right);
+    uint32_t splitCapacity = SplitCapacity(numSplits, maxSeqlenQ, blockDim, left, right);
+    // Keep older, wider auto-decode buffers reusable at the captured address.
+    if (out && numSplits == 0 && splitCapacity == 1) {
+        const uint32_t priorCapacity = SplitCapacity(0, maxSeqlenQ, blockDim, -1, -1);
+        if (out->numel() == static_cast<int64_t>(Mxfp8MetadataBytes(batch, priorCapacity))) {
+            splitCapacity = priorCapacity;
+        }
+    }
     const uint64_t legacyBytes = Mxfp8MetadataBytes(batch, splitCapacity);
     const bool prefill = headDim == 128 && maxSeqlenQ >= kQBlockRows && numSplits <= 1 && !hasSoftcap &&
                          windowLeft < 0 && (causal || windowRight < 0);

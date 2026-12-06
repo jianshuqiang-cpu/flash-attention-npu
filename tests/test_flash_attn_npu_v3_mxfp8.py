@@ -14,6 +14,7 @@ from flash_attn_npu_3 import (
     flash_attn_func,
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
+    flash_attn_with_kvcache_lean,
     get_scheduler_metadata,
     quantize_mxfp8,
 )
@@ -252,6 +253,35 @@ def test_paged_metadata_refresh(capture):
     check(out[0], lse[0], reference(dq, dk[:33], dv[:33], splits=3))
     auto, auto_lse = flash_attn_with_kvcache(q, k, v, **kwargs)
     assert torch.equal(out, auto) and torch.equal(lse, auto_lse)
+
+
+@pytest.mark.parametrize("dim,batch,heads,kv_heads", [(128, 3, 6, 2), (192, 2, 10, 2)])
+def test_short_window_auto_plan_and_lean(dim, batch, heads, kv_heads):
+    nq, nk, page = 3, 2051, 128
+    pages = (nk + page - 1) // page
+    q, qs = quant((batch, nq, heads, dim), "q", 91)
+    k, ks = quant((pages, page, kv_heads, dim), "k", 92)
+    v, vs = quant(k.shape, "v", 93)
+    table = lengths([list(range(pages)) for _ in range(batch)])
+    lens = lengths([nk - i * 31 for i in range(batch)])
+    flags = dict(causal=True, quant_mode="mxfp8")
+    window = (191, 0)
+    shape = (batch, nq, pages * page, heads, kv_heads, dim, lens)
+    fresh = get_scheduler_metadata(*shape, page_size=page, window_size=window, **flags)
+    forced = get_scheduler_metadata(*shape, page_size=page, window_size=window, num_splits=1, **flags)
+    legacy = get_scheduler_metadata(*shape, page_size=page, **flags)
+    assert fresh.shape == forced.shape and fresh.numel() < legacy.numel()
+    ptr = legacy.data_ptr()
+    updated = get_scheduler_metadata(*shape, page_size=page, window_size=window, out=legacy, **flags)
+    assert updated.data_ptr() == ptr
+    options = dict(**flags, window_size=window, page_table=table, cache_seqlens=lens,
+                   q_descale=qs, k_descale=ks, v_descale=vs, return_softmax_lse=True)
+    expected = flash_attn_with_kvcache(q, k, v, scheduler_metadata=forced, num_splits=1, **options)
+    for md in (fresh, legacy):
+        actual = flash_attn_with_kvcache_lean(q, k, v, scheduler_metadata=md, **options)
+        assert all(torch.equal(x, y) for x, y in zip(actual, expected, strict=True))
+    direct = flash_attn_with_kvcache(q, k, v, **options)
+    assert all(torch.equal(x, y) for x, y in zip(direct, expected, strict=True))
 
 
 def test_mode_checks_and_empty_rows():

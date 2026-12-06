@@ -961,7 +961,7 @@ def get_scheduler_metadata(
 
     All MXFP8 modes, including "mxfp8_paired_q", share the same scheduler metadata.
     The returned uint8 tensor can be cloned, copied, or refreshed on the
-    current stream with out=metadata.
+    current stream with out=metadata. MXFP8 always plans on the NPU.
     Packed KV with physical padding uses cu_seqlens_k for offsets and
     cache_seqlens for live lengths. seqused_q optionally shortens packed Q.
     A prepared MX plan owns its lengths and split count. Each forward call
@@ -1144,6 +1144,9 @@ def flash_attn_with_kvcache_lean(
     window_size=(-1, -1),
     softcap=0.0,
     return_softmax_lse=False,
+    *,
+    q_descale=None,
+    quant_mode=None,
 ):
     """Minimal-overhead inference entry for steady-state paged decoding.
 
@@ -1157,11 +1160,39 @@ def flash_attn_with_kvcache_lean(
       * ``scheduler_metadata`` produced by :func:`get_scheduler_metadata`
         (and by :func:`prepare_fd_metadata` when FlashDecode should be used);
       * no append-KV, no rotary, no explicit ``num_splits``.
+
+    For MXFP8, pass all three grouped scales and prepared MXFP8 metadata.
     """
     if scheduler_metadata is None:
         raise ValueError("flash_attn_with_kvcache_lean requires scheduler_metadata")
     if page_table is None:
         raise ValueError("flash_attn_with_kvcache_lean requires a paged cache (page_table)")
+    scales = (q_descale, k_descale, v_descale)
+    if _use_mxfp8(quant_mode, q, k_cache, v_cache, scales):
+        return _mx_forward(
+            q,
+            k_cache,
+            v_cache,
+            scales,
+            lengths=cache_seqlens,
+            cu_q=cu_seqlens_q,
+            max_q=q.shape[1] if cu_seqlens_q is None else max_seqlen_q,
+            max_k=page_table.size(1) * k_cache.size(1),
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            softcap=softcap,
+            num_splits=0,
+            scheduler_metadata=scheduler_metadata,
+            return_lse=return_softmax_lse,
+            qv=None,
+            attention_chunk=0,
+            pack_gqa=None,
+            sm_margin=0,
+            page_table=page_table,
+            outer_512=quant_mode == "mxfp8_512",
+            paired_q=quant_mode == "mxfp8_paired_q",
+        )
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)
     layout = _LAYOUT_TND if cu_seqlens_q is not None else _LAYOUT_BSND
@@ -1190,7 +1221,7 @@ def flash_attn_with_kvcache_lean(
         None,
         None,
         None,
-        None,
+        q_descale,
         k_descale,
         v_descale,
         softmax_scale,
