@@ -284,6 +284,44 @@ def test_short_window_auto_plan_and_lean(dim, batch, heads, kv_heads):
     assert all(torch.equal(x, y) for x, y in zip(direct, expected, strict=True))
 
 
+@pytest.mark.parametrize(
+    "q_lens, kv_lens, heads, kv_heads, splits",
+    [
+        ((1, 1), (515, 900), 16, 1, 1),
+        ((3, 2), (515, 900), 32, 2, 1),
+        ((0, 1, 3, 6, 9, 16), (98, 0, 257, 3, 1107, 913), 38, 2, 3),
+    ],
+)
+def test_d192_grouped_decode_matches_per_head(q_lens, kv_lens, heads, kv_heads, splits):
+    dim, page = 192, 128
+    pages = 9
+    batch = len(q_lens)
+    q, qs = quant((sum(q_lens), heads, dim), "q", 94)
+    k, ks = quant((pages, page, kv_heads, dim), "k", 95)
+    v, vs = quant(k.shape, "v", 96)
+    cu_q = lengths([0, *torch.tensor(q_lens).cumsum(0).tolist()])
+    kv_lengths = lengths(kv_lens)
+    table = lengths([[(seq + i) % pages for i in range(pages)] for seq in range(batch)])
+    flags = dict(quant_mode="mxfp8", causal=True, window_size=(511, 0), num_splits=splits)
+
+    def call(q_capacity):
+        metadata = get_scheduler_metadata(
+            batch, q_capacity, pages * page, heads, kv_heads, dim, kv_lengths,
+            cu_seqlens_q=cu_q, page_size=page, **flags,
+        )
+        return flash_attn_with_kvcache(
+            q, k, v, cu_seqlens_q=cu_q, max_seqlen_q=q_capacity, page_table=table,
+            scheduler_metadata=metadata.clone(), q_descale=qs, k_descale=ks, v_descale=vs,
+            softcap=2.0, return_softmax_lse=True, **flags,
+        )
+
+    out, lse = call(max(q_lens))
+    # A larger capacity selects the per-head kernel with the same live input.
+    per_head, per_head_lse = call(17)
+    assert torch.equal(out, per_head)
+    assert torch.equal(lse, per_head_lse)
+
+
 def test_mode_checks_and_empty_rows():
     q, qs = quant((1, 9, 2, 128), "q", 1)
     k, ks = quant((1, 33, 1, 128), "k", 2)

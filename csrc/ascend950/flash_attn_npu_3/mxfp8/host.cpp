@@ -506,7 +506,11 @@ uint32_t StaticLaunchCores(const FwdGeometry& g, uint32_t deviceCores)
 {
     const uint32_t splitsStatic = g.splitCapacity;
     const uint64_t qBlocks = std::max<uint64_t>(1, CeilDiv64(g.qCapacity, kQBlockRows));
-    const uint64_t tasks = static_cast<uint64_t>(g.batch) * g.headsQ * qBlocks * (splitsStatic > 1 ? splitsStatic : 1);
+    uint64_t tasksPerSequence = g.headsQ * qBlocks;
+    if (fa_mxfp8::MxGroupedDecode(g.headDim, g.qCapacity, g.headsQ, g.headsKv)) {
+        tasksPerSequence = fa_mxfp8::MxDecodeGrid(g.qCapacity, g.headsQ, g.headsKv).tasksPerSequence;
+    }
+    const uint64_t tasks = g.batch * tasksPerSequence * splitsStatic;
     return static_cast<uint32_t>(std::min<uint64_t>(deviceCores, std::max<uint64_t>(1, tasks)));
 }
 

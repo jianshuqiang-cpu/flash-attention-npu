@@ -240,13 +240,13 @@ __aicore__ inline void LoadMx(LocalTensor<mx_fp8_e4m3_t> dst, LocalTensor<fp8_e4
     LoadData(dst, data, scale, load, mx);
 }
 
-// Split the DN tile along N so each AIV receives its 64 query columns.
-__aicore__ inline void CopyCubeTileToAiv(uint32_t dst, uint32_t src, uint32_t rows)
+// Split the DN tile along N. Each AIV keeps a 64-column UB pitch.
+__aicore__ inline void CopyCubeTileToAiv(uint32_t dst, uint32_t src, uint32_t rows, uint32_t queryCols)
 {
     LocalTensor<float> d(TPosition::VECCALC, dst, rows * 64);
-    LocalTensor<float> s(TPosition::CO1, src, rows * 128);
+    LocalTensor<float> s(TPosition::CO1, src, rows * queryCols);
     FixpipeParamsC310<CO2Layout::ROW_MAJOR> p;
-    p.nSize = 128;
+    p.nSize = queryCols;
     p.mSize = rows;
     p.srcStride = rows;
     p.dstStride = 64;
@@ -261,34 +261,35 @@ __aicore__ inline void CopyCubeTileToAiv(uint32_t dst, uint32_t src, uint32_t ro
 }
 
 #ifdef __DAV_VEC__
-// Each AIV writes its 64-query half of the 128-key P tile and its four scales.
-__aicore__ inline void CopyMxProbToL1(uint32_t slot, uint32_t probUb, uint32_t sub)
+// Each AIV writes its query columns to a compact L1 P tile.
+__aicore__ inline void CopyMxProbToL1(uint32_t slot, uint32_t probUb, uint32_t sub, uint32_t cols)
 {
     LocalTensor<uint32_t> src(TPosition::VECCALC, probUb, 2048);
-    LocalTensor<uint32_t> dst(TPosition::A1, MxL1Layout::probability + slot * kPSlotL1 + sub * 2048, 4096);
-    DataCopy(dst, src, DataCopyParams(4, 64, 0, 64));
+    LocalTensor<uint32_t> dst(TPosition::A1, MxL1Layout::probability + slot * kPSlotL1 + sub * cols * 32, 4096);
+    DataCopy(dst, src, DataCopyParams(4, cols, 64 - cols, cols));
 }
 
-__aicore__ inline void PublishMxScales(uint32_t firstSlot, uint32_t tiles, uint32_t scaleUb, uint32_t sub)
+__aicore__ inline void PublishMxScales(uint32_t firstSlot, uint32_t tiles, uint32_t scaleUb, uint32_t sub,
+                                     uint32_t cols)
 {
     LocalTensor<uint8_t> src(TPosition::VECCALC, scaleUb, 256);
     Fence<HardEvent::V_MTE3>();
     for (uint32_t i = 0; i < tiles; ++i) {
         const uint32_t slot = firstSlot + i;
-        LocalTensor<uint8_t> dst(TPosition::A1, MxL1Layout::pScale + slot * kPScaleSlotL1 + sub * 256, 256);
-        DataCopy(dst, src, DataCopyParams(8, 1, 0, 0));
+        LocalTensor<uint8_t> dst(TPosition::A1, MxL1Layout::pScale + slot * kPScaleSlotL1 + sub * cols * 4, 256);
+        DataCopy(dst, src, DataCopyParams(cols / 8, 1, 0, 0));
     }
 }
 #endif
 
 // Tile-aligned KV loop range for one (task, split): visible interval intersected
 // with the split tile delimiters. Returns the tile count (0 = empty task).
-__aicore__ inline uint32_t TaskKvRange(int32_t qblock, int32_t rows, int32_t qlen, int32_t klen,
+__aicore__ inline uint32_t TaskKvRange(uint32_t queryStart, int32_t rows, int32_t qlen, int32_t klen,
                                        int64_t windowLeft, int64_t windowRight, bool splitMode, uint32_t split,
                                        uint32_t numSplits, uint32_t tKv, uint64_t splitDescAddr, uint32_t* kvLo,
                                        uint32_t* kvHi)
 {
-    const auto visible = MxVisibleKeys(qblock * kQBlockRows, rows, qlen, klen, windowLeft, windowRight);
+    const auto visible = MxVisibleKeys(queryStart, rows, qlen, klen, windowLeft, windowRight);
     if (visible.begin >= visible.end) {
         *kvLo = 0;
         *kvHi = 0;
@@ -364,6 +365,39 @@ struct TaskSequence {
         kvLength = kvLengths.GetValue(seq);
     }
 };
+
+struct QueryTask {
+    int64_t physicalStart;
+    uint32_t sequence, tokenStart, firstHead, heads, kvHead, rows, qLength, kvLength;
+};
+
+template <bool Grouped>
+__aicore__ inline QueryTask GetQueryTask(const TaskIndex& index, TaskSequence& sequence,
+                                         const MxDecodeGrid& grid, uint32_t batch,
+                                         const GlobalTensor<uint32_t>& prefix, const GlobalTensor<int32_t>& qStarts,
+                                         const GlobalTensor<int32_t>& qLengths,
+                                         const GlobalTensor<int32_t>& kvLengths)
+{
+    if constexpr (Grouped) {
+        const uint32_t blocks = grid.tasksPerSequence / grid.packsPerSequence;
+        const uint32_t seq = index.block / blocks;
+        const uint32_t token = (index.block % blocks) * grid.tokensPerTile;
+        const uint32_t kvHead = index.head / grid.packsPerKv;
+        const uint32_t head = (index.head % grid.packsPerKv) * kDecodeHeadsPerPack;
+        const uint32_t qLen = qLengths.GetValue(seq);
+        return {static_cast<int64_t>(qStarts.GetValue(seq)) + token, seq, token, kvHead * grid.headsPerKv + head,
+                min(kDecodeHeadsPerPack, grid.headsPerKv - head), kvHead,
+                token < qLen ? min(grid.tokensPerTile, qLen - token) : 0U, qLen,
+                static_cast<uint32_t>(kvLengths.GetValue(seq))};
+    } else {
+        sequence.Advance(index.block, batch, prefix, qStarts, qLengths, kvLengths);
+        const uint32_t token = (index.block - sequence.firstBlock) * kQBlockRows;
+        const uint32_t qLen = sequence.qLength;
+        return {static_cast<int64_t>(sequence.qStart) + token, sequence.nextSequence - 1, token, index.head, 1,
+                index.head / grid.headsPerKv, min(kQBlockRows, qLen - token), qLen,
+                static_cast<uint32_t>(sequence.kvLength)};
+    }
+}
 
 // Per-call GM geometry carried into the K/V tile loader.
 struct TaskGeo {
@@ -449,6 +483,28 @@ __aicore__ inline void LoadKvTile(uint32_t l1slot, uint32_t kb, uint32_t keyRows
 }
 
 #ifdef __DAV_CUBE__
+__aicore__ inline void LoadGroupedQ(const LocalTensor<fp8_e4m3fn_t>& qL1, const LocalTensor<fp8_e8m0_t>& qsL1,
+                                   const GlobalTensor<fp8_e4m3fn_t>& q, const GlobalTensor<uint8_t>& qs,
+                                   const QueryTask& task, uint32_t cols, uint32_t dim,
+                                   int64_t qTokenStride, int64_t qHeadStride, int64_t qsTokenStride,
+                                   int64_t qsHeadStride)
+{
+    const uint32_t pairs = dim / 64;
+    if (task.rows * task.heads != cols) {
+        FillL1(kQL1, cols * dim, 0);
+        FillL1(MxL1Layout::qScale, cols * pairs * 2, 0x7f7f);
+        PipeBarrier<PIPE_MTE2>();
+    }
+    // GM is [token, head, D]. One 16-row NZ fractal per token gives the
+    // Cube a continuous query dimension, including at the tail of a head group.
+    const Nd2NzParams data(task.rows, task.heads, dim, qTokenStride, qHeadStride,
+                           cols, 1, kDecodeHeadsPerPack * 32);
+    DataCopy(qL1, q, data);
+    const Dn2NzParams scale(task.rows, pairs, task.heads, qsTokenStride / 2, qsHeadStride / 2,
+                           pairs, 1, kDecodeHeadsPerPack * pairs);
+    DataCopy(qsL1.ReinterpretCast<half>(), qs.ReinterpretCast<half>(), scale);
+}
+
 struct CubeGroup {
     uint32_t seq, head, keyStart, keyEnd, count;
 };
@@ -458,7 +514,8 @@ __aicore__ inline void RunCubeGroup(const CubeGroup& group, uint32_t phase, uint
                                     const TaskGeo& geo, const GlobalTensor<fp8_e4m3fn_t>& kGm,
                                     const GlobalTensor<fp8_e4m3fn_t>& vGm, const GlobalTensor<uint8_t>& ksGm,
                                     const GlobalTensor<uint8_t>& vsGm, const GlobalTensor<int32_t>& pageTable,
-                                    const GlobalTensor<uint32_t>& kvPrefix, const GlobalTensor<uint32_t>& vscalePrefix)
+                                    const GlobalTensor<uint32_t>& kvPrefix, const GlobalTensor<uint32_t>& vscalePrefix,
+                                    uint32_t queryCols)
 {
     using L1 = MxL1Layout;
     constexpr uint32_t operandBase = PV ? L1::value : kKL1;
@@ -496,7 +553,7 @@ __aicore__ inline void RunCubeGroup(const CubeGroup& group, uint32_t phase, uint
                 WaitSubs<PIPE_MTE1>(kHalfReady + 2 * phase + tile / 2);
             }
             const uint32_t pSlot = phase * kOuterTiles + tile;
-            LoadMx(b, prob[pSlot * kPSlotL1], pScale[pSlot * kPScaleSlotL1], 128, false, 4);
+            LoadMx(b, prob[pSlot * kPSlotL1], pScale[pSlot * kPScaleSlotL1], queryCols, false, 4);
         }
         SetFlag<HardEvent::MTE1_MTE2>(dmaEvent(tile));
         SetFlag<HardEvent::MTE1_M>(inputReady);
@@ -513,25 +570,25 @@ __aicore__ inline void RunCubeGroup(const CubeGroup& group, uint32_t phase, uint
         }
         MmadParams mm;
         mm.m = rows;
-        mm.n = 128;
+        mm.n = queryCols;
         mm.k = PV ? 128 : geo.dim;
         mm.unitFlag = 0;
         mm.cmatrixSource = false;
         mm.cmatrixInitVal = !PV || tile == 0;
         mm.disableGemv = true;
-        Mmad(LocalTensor<float>(TPosition::CO1, lo, rows * 128), a, b, mm);
+        Mmad(LocalTensor<float>(TPosition::CO1, lo, rows * queryCols), a, b, mm);
         SetFlag<HardEvent::M_MTE1>(inputReady);
         if (!PV || tile + 1 == group.count) {
             SetFlag<HardEvent::M_FIX>(result);
             WaitFlag<HardEvent::M_FIX>(result);
             if constexpr (PV) {
                 WaitSubs<PIPE_FIX>(kPvConsumed);
-                CopyCubeTileToAiv(kOuterPvUb, lo, rows);
+                CopyCubeTileToAiv(kOuterPvUb, lo, rows, queryCols);
                 SignalSubs<PIPE_FIX>(kPvReady);
             } else {
                 const uint32_t scoreBank = scoreIssued % kScoreSlots;
                 WaitSubs<PIPE_FIX>(kScoreFree + scoreBank);
-                CopyCubeTileToAiv(kExScoreUb + scoreBank * kScoreSlotUb, lo, rows);
+                CopyCubeTileToAiv(kExScoreUb + scoreBank * kScoreSlotUb, lo, rows, queryCols);
                 SignalSubs<PIPE_FIX>(kScoreReady + scoreBank);
                 ++scoreIssued;
             }
@@ -588,9 +645,9 @@ __simd_callee__ inline void MxFullScore(__ubuf__ float* src, RegTensor<float>& m
     Max(maximum, maximum, x, all);
 }
 
-template <bool FULL, bool RAW>
+template <bool FULL, bool RAW, bool Grouped = false>
 __simd_vf__ inline void MxPrepareScores(__ubuf__ float* src, __ubuf__ float* tileMax, int32_t rows,
-                                        int32_t keys, int32_t lower, int32_t upper, float scale)
+                                        int32_t keys, int32_t lower, int32_t upper, float scale, uint32_t heads)
 {
     MaskReg all = CreateMask<float, MaskPattern::ALL>();
     RegTensor<float> maximum, negative;
@@ -616,7 +673,18 @@ __simd_vf__ inline void MxPrepareScores(__ubuf__ float* src, __ubuf__ float* til
         Duplicate(lowerBound, lower, all);
         Duplicate(upperBound, upper, all);
         MaskReg valid;
-        Compares<int32_t, CMPMODE::LT>(valid, lane, rows, all);
+        if constexpr (Grouped) {
+            RegTensor<int32_t> head, headMask;
+            Duplicate(headMask, static_cast<int32_t>(kDecodeHeadsPerPack - 1), all);
+            And(head, lane, headMask, all);
+            ShiftRights(lane, lane, static_cast<int16_t>(kDecodeHeadShift), all);
+            MaskReg liveHead;
+            Compares<int32_t, CMPMODE::LT>(liveHead, head, static_cast<int32_t>(heads), all);
+            Compares<int32_t, CMPMODE::LT>(valid, lane, rows, all);
+            And(valid, valid, liveHead, all);
+        } else {
+            Compares<int32_t, CMPMODE::LT>(valid, lane, rows, all);
+        }
         auto* load = src;
         auto* store = src;
         for (uint16_t k = 0; k < static_cast<uint16_t>(keys); ++k) {
@@ -651,9 +719,10 @@ __aicore__ inline int32_t ClampLaneBase(int64_t base)
     return static_cast<int32_t>(base < -128 ? -128 : (base > 64 ? 64 : base));
 }
 
+template <bool Grouped>
 __aicore__ inline void PrepareMxScoreTile(uint32_t scoreBank, uint32_t slot, uint32_t state, uint32_t keyLo, int32_t qbase,
                                           int32_t rows, int32_t klen, int32_t qlen, int64_t windowLeft,
-                                          int64_t windowRight, float scale, bool hasSoftcap, float softcap)
+                                          int64_t windowRight, float scale, bool hasSoftcap, float softcap, uint32_t heads)
 {
     const int32_t keys = min(128, klen - static_cast<int32_t>(keyLo));
     const int64_t bias = static_cast<int64_t>(keyLo) - klen + qlen - qbase;
@@ -672,17 +741,20 @@ __aicore__ inline void PrepareMxScoreTile(uint32_t scoreBank, uint32_t slot, uin
     // With positive finite scale the maximum can be taken on the native QK
     // tile; full tiles need no UB writeback. Apply the same scale while packing P.
     const bool raw = scale > 0.0f && scale < kPlusInf;
-    const bool full = rows == 64 && keys == 128 && lower + 127 <= 0 && upper >= 63;
-    if (full) {
-        if (raw) {
-            MxPrepareScores<true, true>(src, maximum, rows, keys, lower, upper, scale);
-        } else {
-            MxPrepareScores<true, false>(src, maximum, rows, keys, lower, upper, scale);
+    if constexpr (!Grouped) {
+        if (rows == 64 && keys == 128 && lower + 127 <= 0 && upper >= 63) {
+            if (raw) {
+                MxPrepareScores<true, true>(src, maximum, rows, keys, lower, upper, scale, heads);
+            } else {
+                MxPrepareScores<true, false>(src, maximum, rows, keys, lower, upper, scale, heads);
+            }
+            return;
         }
-    } else if (raw) {
-        MxPrepareScores<false, true>(src, maximum, rows, keys, lower, upper, scale);
+    }
+    if (raw) {
+        MxPrepareScores<false, true, Grouped>(src, maximum, rows, keys, lower, upper, scale, heads);
     } else {
-        MxPrepareScores<false, false>(src, maximum, rows, keys, lower, upper, scale);
+        MxPrepareScores<false, false, Grouped>(src, maximum, rows, keys, lower, upper, scale, heads);
     }
 }
 
@@ -760,7 +832,7 @@ __simd_vf__ inline void MxUpdateBasis(__ubuf__ float* state, uint32_t tiles)
 }
 
 __aicore__ inline void PackMxHalfToL1(uint32_t firstBank, uint32_t pSlot, uint32_t tiles, __ubuf__ float* basis,
-                                      __ubuf__ float* sum, uint32_t sub, float scale)
+                                      __ubuf__ float* sum, uint32_t sub, uint32_t cols, float scale)
 {
     const uint32_t secondBank = (firstBank + 1) % kScoreSlots;
     auto* first = reinterpret_cast<__ubuf__ float*>(kExScoreUb + firstBank * kScoreSlotUb);
@@ -778,7 +850,7 @@ __aicore__ inline void PackMxHalfToL1(uint32_t firstBank, uint32_t pSlot, uint32
     }
     Fence<HardEvent::V_MTE3>();
     for (uint32_t i = 0; i < tiles; ++i) {
-        CopyMxProbToL1(pSlot + i, kOuterProbUb + i * kPSlot, sub);
+        CopyMxProbToL1(pSlot + i, kOuterProbUb + i * kPSlot, sub, cols);
     }
 }
 
@@ -958,6 +1030,92 @@ __aicore__ inline void WriteEmptyOutputs(const Mxfp8FwdLaunchArgs& args, int64_t
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
 }
 
+struct DecodeOutput {
+    uint64_t physicalStart;
+    uint32_t seq, tokenStart, head, heads, rows;
+};
+
+// Each DMA block holds one FP32 scalar, so a token's LSE can be scattered
+// into the public head-major layout without a separate transpose kernel.
+__simd_vf__ inline void StageDecodeLse(__ubuf__ float* dst, __ubuf__ float* src)
+{
+    MaskReg all = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<int32_t> lanes;
+    RegTensor<uint32_t> index;
+    RegTensor<float> values;
+    Arange(lanes, 0);
+    ShiftLefts(index, reinterpret_cast<RegTensor<uint32_t>&>(lanes), int16_t(3), all);
+    LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    LoadAlign(values, src);
+    Scatter(dst, values, index, all);
+}
+
+__aicore__ inline void WriteDecodeOutput(const Mxfp8FwdLaunchArgs& args, const DecodeOutput& group,
+                                        uint32_t outUb, uint32_t lseUb, uint32_t dmaUb)
+{
+    using Output = bfloat16_t;
+    const uint32_t dim = args.head_dim_v;
+    const int64_t oRowStride = static_cast<int64_t>(args.num_heads_q) * dim;
+    const uint64_t oBase = group.physicalStart * oRowStride + static_cast<uint64_t>(group.head) * dim;
+    const LocalTensor<Output> src(TPosition::VECCALC, outUb, 64 * (dim + 16));
+    const auto oGm = Bind<Output>(args.out);
+    const LocalTensor<float> lseSrc(TPosition::VECCALC, dmaUb, 64 * 8);
+    const auto lseGm = Bind<float>(args.lse);
+    const uint64_t lseBase = args.layout == kLayoutTnd
+        ? static_cast<uint64_t>(group.head) * args.q_rows + group.physicalStart
+        : (static_cast<uint64_t>(group.seq) * args.num_heads_q + group.head) * args.q_rows + group.tokenStart;
+    if (args.lse) {
+        StageDecodeLse(reinterpret_cast<__ubuf__ float*>(dmaUb), reinterpret_cast<__ubuf__ float*>(lseUb));
+    }
+    Fence<HardEvent::V_MTE3>();
+    for (uint32_t token = 0; token < group.rows; ++token) {
+        DataCopyPad(oGm[oBase + token * oRowStride], src[token * kDecodeHeadsPerPack * (dim + 16)],
+                    DataCopyExtParams(group.heads, dim * sizeof(Output), 1, 0, 0));
+        if (args.lse) {
+            DataCopyPad(lseGm[lseBase + token], lseSrc[token * kDecodeHeadsPerPack * 8],
+                        DataCopyExtParams(group.heads, sizeof(float), 0, (args.q_rows - 1) * sizeof(float), 0));
+        }
+    }
+    Fence<HardEvent::MTE3_V>();
+}
+
+template <bool Empty>
+__aicore__ inline void WriteDecodeSplit(const Mxfp8FwdLaunchArgs& args, const DecodeOutput& group,
+                                       uint64_t desc, uint32_t split, uint32_t dmaUb,
+                                       uint32_t saved = 0, uint32_t partialUb = 0)
+{
+    const auto combine = ReadCombine(desc);
+    const auto maxima = Bind<float>(args.workspace + combine.row_max_bytes);
+    const auto sums = Bind<float>(args.workspace + combine.row_sum_bytes);
+    const auto partial = Bind<float>(args.workspace + combine.partial_o_bytes);
+    constexpr uint32_t statElements = 64 * 8;
+    const LocalTensor<float> maxSrc(TPosition::VECCALC, dmaUb, statElements);
+    const LocalTensor<float> sumSrc(TPosition::VECCALC, dmaUb + statElements * sizeof(float), statElements);
+    const uint32_t dim = args.head_dim_v;
+    const LocalTensor<float> oSrc(TPosition::VECCALC, partialUb, 64 * dim);
+    PackSplitStats<Empty>(reinterpret_cast<__ubuf__ float*>(dmaUb),
+                          reinterpret_cast<__ubuf__ float*>(dmaUb + statElements * sizeof(float)),
+                          reinterpret_cast<__ubuf__ float*>(saved + SavedRows::maximum),
+                          reinterpret_cast<__ubuf__ float*>(saved + SavedRows::denominator),
+                          reinterpret_cast<__ubuf__ float*>(saved + SavedRows::bad));
+    Fence<HardEvent::V_MTE3>();
+    const DataCopyExtParams stats(group.heads, sizeof(float), 0, (combine.row_max_s1 - 1) * sizeof(float), 0);
+    const DataCopyExtParams values(group.heads, dim * sizeof(float), 0, (combine.partial_o_s1 - dim) * sizeof(float), 0);
+    for (uint32_t token = 0; token < group.rows; ++token) {
+        const uint64_t row = group.physicalStart + token;
+        const uint32_t lane = token * kDecodeHeadsPerPack;
+        const uint64_t stat = row * combine.row_max_s0 + static_cast<uint64_t>(group.head) * combine.row_max_s1 + split;
+        DataCopyPad(maxima[stat], maxSrc[lane * 8], stats);
+        DataCopyPad(sums[stat], sumSrc[lane * 8], stats);
+        if constexpr (!Empty) {
+            const uint64_t offset = row * combine.partial_o_s0 +
+                static_cast<uint64_t>(group.head) * combine.partial_o_s1 + static_cast<uint64_t>(split) * combine.partial_o_s2;
+            DataCopyPad(partial[offset], oSrc[lane * dim], values);
+        }
+    }
+    Fence<HardEvent::MTE3_V>();
+}
+
 // Fill a contiguous output slice across all vector sub-blocks.
 template <class T>
 __aicore__ inline void FillMxOutput(uint64_t address, uint64_t elements, T value, uint32_t cubeCores)
@@ -980,6 +1138,7 @@ __aicore__ inline void FillMxOutput(uint64_t address, uint64_t elements, T value
 // ---------------------------------------------------------------------------
 // Main forward kernel.
 // ---------------------------------------------------------------------------
+template <bool Grouped = false>
 __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
 {
     using L1 = MxL1Layout;
@@ -1004,6 +1163,9 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
     const uint32_t kGroupsQk = dim / 32;
     const uint32_t splits = max(h.GetValue(10), 1U);
     const bool splitMode = splits > 1;
+    const MxDecodeGrid grid(Grouped ? args.q_capacity : 1U, qHeads, kvHeads);
+    const uint32_t queryCols = Grouped ? grid.queryCols : kQBlockRows;
+    const uint32_t taskHeads = Grouped ? grid.packsPerSequence : qHeads;
     const bool softcap = args.has_softcap;
     const int64_t windowLeft = args.window_left;
     const int64_t windowRight = args.window_right;
@@ -1059,7 +1221,7 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
     const uint64_t splitDescAddr = args.metadata + Mxfp8OffsetSplits(batch);
     const uint64_t combineDescAddr = args.metadata + Mxfp8OffsetCombine(batch, args.split_capacity);
 
-    const uint32_t totalTasks = h.GetValue(26);
+    const uint64_t totalTasks = Grouped ? static_cast<uint64_t>(batch) * grid.tasksPerSequence * splits : h.GetValue(26);
 
     TaskGeo geo;
     geo.paged = paged;
@@ -1087,7 +1249,6 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
     // Cube side.
     // -----------------------------------------------------------------------
     const uint32_t core = GetBlockIdx();
-    const uint32_t headsPerKv = qHeads / kvHeads;
     const LocalTensor<fp8_e4m3fn_t> qL1(TPosition::A1, kQL1, kMaxDim * 128);
     const LocalTensor<fp8_e8m0_t> qsL1(TPosition::A1, L1::qScale, kQkScaleSlotL1);
     const auto qL0 = LocalTensor<fp8_e4m3fn_t>(TPosition::B2, kL0BQ, kOperandSlotL1).ReinterpretCast<mx_fp8_e4m3_t>();
@@ -1097,61 +1258,59 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
     const auto retire = [&]() __aicore__ {
         const uint32_t phase = retired % kPhases;
         RunCubeGroup<true>(pending[phase], phase, scoreIssued, geo, kGm, vGm, ksGm, vsGm,
-                           pageTableGm, kvPrefix, vscalePrefix);
+                           pageTableGm, kvPrefix, vscalePrefix, queryCols);
         ++retired;
     };
     TaskSequence sequence;
-    const TaskIndex step(args.launch_cores, qHeads, splits);
-    TaskIndex index(core, qHeads, splits);
-    for (uint64_t task = core; task < totalTasks; task += args.launch_cores, index.Advance(step, qHeads, splits)) {
-        const uint32_t qblockLin = index.block, head = index.head, split = index.split;
-        sequence.Advance(qblockLin, batch, qblockPrefix, qStarts, qLengths, kvLengths);
-        const uint32_t seq = sequence.nextSequence - 1;
-        const uint32_t qblock = qblockLin - sequence.firstBlock;
-        const int32_t qlen = sequence.qLength;
-        const int32_t klen = sequence.kvLength;
-        const int64_t qstartPhys = static_cast<int64_t>(sequence.qStart) + qblock * 128;
-        const int32_t rows = min(static_cast<int32_t>(128), qlen - static_cast<int32_t>(qblock * 128));
-        if (rows <= 0) {
+    const TaskIndex step(args.launch_cores, taskHeads, splits);
+    TaskIndex index(core, taskHeads, splits);
+    for (uint64_t task = core; task < totalTasks; task += args.launch_cores, index.Advance(step, taskHeads, splits)) {
+        const auto q = GetQueryTask<Grouped>(index, sequence, grid, batch, qblockPrefix, qStarts, qLengths, kvLengths);
+        if (q.rows == 0) {
             continue;
         }
-        const uint32_t kvHead = head / headsPerKv;
 
         // KV tile range for this (task, split); same arithmetic as the AIV side.
-        const uint32_t tKv = (static_cast<uint32_t>(klen) + 127) / 128;
+        const uint32_t tKv = (q.kvLength + 127) / 128;
         uint32_t kvLo = 0;
         uint32_t kvHi = 0;
-        const uint32_t tileCount = TaskKvRange(qblock, rows, qlen, klen, windowLeft, windowRight, splitMode,
-                                               split, splits, tKv, splitDescAddr, &kvLo, &kvHi);
+        // Keep the original KV block boundaries for all tokens of a short query.
+        const uint32_t tileCount = TaskKvRange(Grouped ? 0 : q.tokenStart, Grouped ? q.qLength : q.rows,
+                                               q.qLength, q.kvLength, windowLeft, windowRight, splitMode,
+                                               index.split, splits, tKv, splitDescAddr, &kvLo, &kvHi);
 
         if (tileCount == 0) {
             continue;
         }
 
         // Q load (once per task), with tail padding.
-        const int64_t qRow =
-            tnd ? (qstartPhys * qS0 + static_cast<int64_t>(head) * qS1)
-                : (static_cast<int64_t>(seq) * qS0 + qblock * 128 * qS1 + static_cast<int64_t>(head) * qS2);
-        const int64_t qsRow =
-            tnd ? (qstartPhys * qscS0 + static_cast<int64_t>(head) * qscS1)
-                : (static_cast<int64_t>(seq) * qscS0 + qblock * 128 * qscS1 + static_cast<int64_t>(head) * qscS2);
+        const int64_t head = q.firstHead;
+        const int64_t qRow = tnd ? q.physicalStart * qS0 + head * qS1
+            : static_cast<int64_t>(q.sequence) * qS0 + q.tokenStart * qS1 + head * qS2;
+        const int64_t qsRow = tnd ? q.physicalStart * qscS0 + head * qscS1
+            : static_cast<int64_t>(q.sequence) * qscS0 + q.tokenStart * qscS1 + head * qscS2;
         Fence<HardEvent::MTE1_MTE2>(); // Previous task's Q has left L1.
-        if (rows != 128) {
-            FillL1(kQL1, kMaxDim * 128, 0);
-            FillL1(L1::qScale, kQkScaleSlotL1, 0x7f7f);
-            PipeBarrier<PIPE_MTE2>();
+        if constexpr (Grouped) {
+            LoadGroupedQ(qL1, qsL1, qGm[qRow], qsGm[qsRow], q, queryCols, dim,
+                         tnd ? qS0 : qS1, tnd ? qS1 : qS2, tnd ? qscS0 : qscS1, tnd ? qscS1 : qscS2);
+        } else {
+            if (q.rows != kQBlockRows) {
+                FillL1(kQL1, kMaxDim * 128, 0);
+                FillL1(L1::qScale, kQkScaleSlotL1, 0x7f7f);
+                PipeBarrier<PIPE_MTE2>();
+            }
+            CopyOperand(qL1, qGm[qRow], q.rows, 128, tnd ? qS0 : qS1, dim);
+            CopyQkScale(qsL1, qsGm[qsRow], q.rows, tnd ? qscS0 : qscS1, kGroupsQk);
         }
-        CopyOperand(qL1, qGm[qRow], rows, 128, tnd ? qS0 : qS1, dim);
-        CopyQkScale(qsL1, qsGm[qsRow], rows, tnd ? qscS0 : qscS1, kGroupsQk);
         Fence<HardEvent::MTE2_MTE1>();
         Fence<HardEvent::M_MTE1>(); // Prior QK must finish reading the resident Q.
-        LoadMx(qL0, qL1, qsL1, 128, false, kGroupsQk);
+        LoadMx(qL0, qL1, qsL1, queryCols, false, kGroupsQk);
 
         for (uint32_t outer = 0; outer < tileCount; outer += kOuterTiles) {
             const uint32_t phase = issued % kPhases;
-            pending[phase] = {seq, kvHead, kvLo + outer * 128, kvHi, min(kOuterTiles, tileCount - outer)};
+            pending[phase] = {q.sequence, q.kvHead, kvLo + outer * 128, kvHi, min(kOuterTiles, tileCount - outer)};
             RunCubeGroup<false>(pending[phase], phase, scoreIssued, geo, kGm, vGm, ksGm, vsGm,
-                                pageTableGm, kvPrefix, vscalePrefix);
+                                pageTableGm, kvPrefix, vscalePrefix, queryCols);
             ++issued;
             if (issued - retired > kPrelaunch) {
                 retire();
@@ -1170,10 +1329,13 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
 
 #ifdef __DAV_VEC__
     // -----------------------------------------------------------------------
-    // Vector side (two AIVs per block; each owns 64 Q rows of every tile).
+    // Vector side (two AIVs per block, each with up to 64 query columns).
     // -----------------------------------------------------------------------
     const uint32_t blockIdx = GetBlockIdx() / GetSubBlockNum();
     const uint32_t sub = GetSubBlockIdx();
+    const uint32_t columnsPerSub = queryCols / 2;
+    const uint32_t subTokens = Grouped ? columnsPerSub / kDecodeHeadsPerPack : columnsPerSub;
+    const uint32_t subStart = sub * subTokens;
 
     const uint32_t valueTileBytes = dimV * 64 * sizeof(float);
     const float packScale = !softcap && softmaxScale > 0.0f && softmaxScale < kPlusInf ? softmaxScale : 1.0f;
@@ -1186,9 +1348,8 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
     auto* state = reinterpret_cast<__ubuf__ float*>(stateUb);
 
     struct OutputGroup {
-        int64_t qstartPhys;
-        uint32_t seq, qblock, head, split;
-        int32_t validRows;
+        DecodeOutput output;
+        uint32_t split;
         bool first, last;
     };
     OutputGroup pending[kPhases];
@@ -1203,9 +1364,8 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
         const uint32_t saved = historyUb + phase * SavedRows::size;
         const uint32_t alphaUb = saved + SavedRows::alpha;
         const bool firstPv = group.first, last = group.last;
-        const int32_t validRows = group.validRows;
-        const int64_t qstartPhys = group.qstartPhys;
-        const uint32_t seq = group.seq, head = group.head, qblock = group.qblock, split = group.split;
+        const auto& output = group.output;
+        const uint32_t validRows = output.rows;
         CrossCoreWaitFlag<4, PIPE_V>(kPvReady);
         if (validRows == 0) {
             CrossCoreSetFlag<4, PIPE_V>(kPvConsumed);
@@ -1215,67 +1375,85 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
             flex_mx_exact_accumulate(accUb, pvUb, alphaUb, dimV, firstPv ? 1 : 0);
         }
         if (last && splitMode) {
+            const uint32_t rows = Grouped ? validRows * kDecodeHeadsPerPack : validRows;
             MxExactPartialTranspose(reinterpret_cast<__ubuf__ float*>(pvUb), reinterpret_cast<__ubuf__ float*>(accUb),
-                                    dimV, validRows);
-            WriteSplitOutput<false>(args.workspace, combineDescAddr, qstartPhys, head, split, sub, validRows,
-                                    splitDmaUb, saved, pvUb, dimV);
+                                    dimV, rows);
+            if constexpr (Grouped) {
+                WriteDecodeSplit<false>(args, output, combineDescAddr, group.split, splitDmaUb, saved, pvUb);
+            } else {
+                WriteSplitOutput<false>(args.workspace, combineDescAddr, output.physicalStart, output.head,
+                                        group.split, 0, validRows, splitDmaUb, saved, pvUb, dimV);
+            }
         } else if (last) {
             flex_mx_exact_finish_d(accUb, pvUb, alphaUb, saved + SavedRows::maximum, saved + SavedRows::denominator,
                                    saved + SavedRows::bad, outUb, lseUb, dimV, firstPv ? 1 : 0);
-            MxLseToGmStage(reinterpret_cast<__ubuf__ float*>(lseUb), validRows);
-            const int64_t lseBase = tnd ? static_cast<int64_t>(head) * args.q_rows + qstartPhys
-                                        : static_cast<int64_t>(seq) * qHeads * args.q_rows +
-                                              static_cast<int64_t>(head) * args.q_rows + qblock * 128;
-            if (args.lse != 0) {
-                GlobalTensor<float> lseGm = Bind<float>(args.lse);
-                LocalTensor<float> lseSrc(TPosition::VECCALC, lseUb, 64);
-                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                DataCopyPad(lseGm[lseBase + sub * 64], lseSrc, DataCopyExtParams(1, validRows * 4, 0, 0, 0));
+            if constexpr (Grouped) {
+                if (args.lse) {
+                    MxLseToGmStage(reinterpret_cast<__ubuf__ float*>(lseUb), validRows * kDecodeHeadsPerPack);
+                }
+                WriteDecodeOutput(args, output, outUb, lseUb, splitDmaUb);
+            } else {
+                MxLseToGmStage(reinterpret_cast<__ubuf__ float*>(lseUb), validRows);
+                const int64_t lseBase = tnd ? static_cast<int64_t>(output.head) * args.q_rows + output.physicalStart
+                    : (static_cast<int64_t>(output.seq) * qHeads + output.head) * args.q_rows + output.tokenStart;
+                if (args.lse != 0) {
+                    GlobalTensor<float> lseGm = Bind<float>(args.lse);
+                    LocalTensor<float> lseSrc(TPosition::VECCALC, lseUb, 64);
+                    Fence<HardEvent::V_MTE3>();
+                    DataCopyPad(lseGm[lseBase], lseSrc, DataCopyExtParams(1, validRows * 4, 0, 0, 0));
+                }
+                const int64_t oBase = output.physicalStart * oRowStride + static_cast<int64_t>(output.head) * dimV;
+                Fence<HardEvent::V_MTE3>();
+                LocalTensor<bfloat16_t> src(TPosition::VECCALC, outUb, 64 * (dimV + 16));
+                auto oGm = Bind<bfloat16_t>(args.out);
+                if (dimV == 128) {
+                    oGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                }
+                DataCopyPad(oGm[oBase], src, DataCopyExtParams(validRows, dimV * 2, 1, (oRowStride - dimV) * 2, 0));
+                Fence<HardEvent::MTE3_V>();
             }
-            const int64_t oBase = qstartPhys * oRowStride + static_cast<int64_t>(head) * dimV;
-            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            LocalTensor<bfloat16_t> src(TPosition::VECCALC, outUb, 64 * (dimV + 16));
-            auto oGm = Bind<bfloat16_t>(args.out);
-            if (dimV == 128) {
-                oGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            }
-            DataCopyPad(oGm[oBase + sub * 64 * oRowStride], src,
-                        DataCopyExtParams(validRows, dimV * 2, 1, (oRowStride - dimV) * 2, 0));
-            SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         }
         CrossCoreSetFlag<4, PIPE_V>(kPvConsumed);
     };
 
     TaskSequence sequence;
-    const TaskIndex step(args.launch_cores, qHeads, splits);
-    TaskIndex index(blockIdx, qHeads, splits);
+    const TaskIndex step(args.launch_cores, taskHeads, splits);
+    TaskIndex index(blockIdx, taskHeads, splits);
     for (uint64_t task = blockIdx; task < totalTasks;
-         task += args.launch_cores, index.Advance(step, qHeads, splits)) {
-        const uint32_t qblockLin = index.block, head = index.head, split = index.split;
-        sequence.Advance(qblockLin, batch, qblockPrefix, qStarts, qLengths, kvLengths);
-        const uint32_t seq = sequence.nextSequence - 1;
-        const uint32_t qblock = qblockLin - sequence.firstBlock;
-        const int32_t qlen = sequence.qLength;
-        const int32_t klen = sequence.kvLength;
-        const int64_t qstartPhys = static_cast<int64_t>(sequence.qStart) + qblock * 128;
-        const int32_t rows = min(static_cast<int32_t>(128), qlen - static_cast<int32_t>(qblock * 128));
-        if (rows <= 0) {
+         task += args.launch_cores, index.Advance(step, taskHeads, splits)) {
+        const auto q = GetQueryTask<Grouped>(index, sequence, grid, batch, qblockPrefix, qStarts, qLengths, kvLengths);
+        if (q.rows == 0) {
             continue;
         }
-        const int32_t qbase = qblock * 128 + static_cast<int32_t>(sub) * 64;
-        const int32_t validRows = max(0, min(64, rows - static_cast<int32_t>(sub) * 64));
+        const DecodeOutput output{static_cast<uint64_t>(q.physicalStart) + subStart, q.sequence,
+            q.tokenStart + subStart, q.firstHead, q.heads, subStart < q.rows ? min(subTokens, q.rows - subStart) : 0U};
 
-        const uint32_t tKv = (static_cast<uint32_t>(klen) + 127) / 128;
+        const uint32_t tKv = (q.kvLength + 127) / 128;
         uint32_t kvLo = 0;
         uint32_t kvHi = 0;
-        const uint32_t tileCount = TaskKvRange(qblock, rows, qlen, klen, windowLeft, windowRight, splitMode,
-                                               split, splits, tKv, splitDescAddr, &kvLo, &kvHi);
+        const uint32_t tileCount = TaskKvRange(Grouped ? 0 : q.tokenStart, Grouped ? q.qLength : q.rows,
+                                               q.qLength, q.kvLength, windowLeft, windowRight, splitMode,
+                                               index.split, splits, tKv, splitDescAddr, &kvLo, &kvHi);
         if (tileCount == 0) {
-            WriteEmptyOutputs(args, qstartPhys, seq, qblock, head, sub, validRows, tnd, oRowStride, dimV, qHeads,
-                              splitMode, split, combineDescAddr, outUb, splitDmaUb);
+            if constexpr (Grouped) {
+                if (output.rows != 0) {
+                    if (splitMode) {
+                        WriteDecodeSplit<true>(args, output, combineDescAddr, index.split, splitDmaUb);
+                    } else {
+                        Duplicate(LocalTensor<uint16_t>(TPosition::VECCALC, outUb, 64 * (kMaxDim + 16)),
+                                  uint16_t(0), 64 * (dimV + 16));
+                        if (args.lse) {
+                            Duplicate(LocalTensor<float>(TPosition::VECCALC, lseUb, 64), kPlusInf, 64);
+                        }
+                        PipeBarrier<PIPE_V>();
+                        WriteDecodeOutput(args, output, outUb, lseUb, splitDmaUb);
+                    }
+                }
+            } else {
+                WriteEmptyOutputs(args, q.physicalStart, q.sequence, q.tokenStart / kQBlockRows, q.firstHead, sub,
+                                  output.rows, tnd, oRowStride, dimV, qHeads, splitMode, index.split,
+                                  combineDescAddr, outUb, splitDmaUb);
+            }
             continue;
         }
         Duplicate(LocalTensor<float>(TPosition::VECCALC, stateUb + MxState::maximum, 64), kMinusInf, 64);
@@ -1289,14 +1467,15 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
             const uint32_t phase = issued % kPhases;
             const uint32_t pSlot = phase * kOuterTiles;
             const bool last = outer + count == tileCount;
-            pending[phase] = {qstartPhys, seq, qblock, head, split, validRows, outer == 0, last};
+            pending[phase] = {output, index.split, outer == 0, last};
             const auto collectHalf = [&](uint32_t first, uint32_t length) __aicore__ {
                 for (uint32_t i = 0; i < length; ++i) {
                     const uint32_t slot = first + i;
                     const uint32_t bank = (scoreIssued + slot) % kScoreSlots;
                     CrossCoreWaitFlag<4, PIPE_V>(kScoreReady + bank);
-                    PrepareMxScoreTile(bank, slot, stateUb, kvLo + (outer + slot) * 128, qbase, validRows, klen, qlen,
-                                       windowLeft, windowRight, softmaxScale, softcap, args.softcap);
+                    PrepareMxScoreTile<Grouped>(bank, slot, stateUb, kvLo + (outer + slot) * 128, output.tokenStart,
+                                                output.rows, q.kvLength, q.qLength, windowLeft, windowRight,
+                                                softmaxScale, softcap, args.softcap, output.heads);
                 }
                 PipeBarrier<PIPE_V>();
             };
@@ -1304,22 +1483,22 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
             collectHalf(0, firstCount);
             MxUpdateBasis<true>(state, count);
             PackMxHalfToL1(scoreIssued % kScoreSlots, pSlot, firstCount, state + MxState::firstBasis / sizeof(float),
-                           state + MxState::firstSum / sizeof(float), sub, packScale);
+                           state + MxState::firstSum / sizeof(float), sub, columnsPerSub, packScale);
             if (count > 2) {
                 // The second row maximum determines the first half's compensation.
                 const uint32_t secondCount = count - 2;
                 collectHalf(2, secondCount);
                 MxUpdateBasis<false>(state, count);
-                PublishMxScales(pSlot, firstCount, stateUb + MxState::firstPackedScale, sub);
+                PublishMxScales(pSlot, firstCount, stateUb + MxState::firstPackedScale, sub, columnsPerSub);
                 CrossCoreSetFlag<4, PIPE_MTE3>(kHalfReady + 2 * phase);
                 Fence<HardEvent::MTE3_V>(); // Both halves share the UB P scratch.
                 PackMxHalfToL1((scoreIssued + 2) % kScoreSlots, pSlot + 2, secondCount,
                                state + MxState::lastBasis / sizeof(float), state + MxState::lastSum / sizeof(float),
-                               sub, packScale);
-                PublishMxScales(pSlot + 2, secondCount, stateUb + MxState::unitPackedScale, sub);
+                               sub, columnsPerSub, packScale);
+                PublishMxScales(pSlot + 2, secondCount, stateUb + MxState::unitPackedScale, sub, columnsPerSub);
                 CrossCoreSetFlag<4, PIPE_MTE3>(kHalfReady + 2 * phase + 1);
             } else {
-                PublishMxScales(pSlot, firstCount, stateUb + MxState::unitPackedScale, sub);
+                PublishMxScales(pSlot, firstCount, stateUb + MxState::unitPackedScale, sub, columnsPerSub);
                 CrossCoreSetFlag<4, PIPE_MTE3>(kHalfReady + 2 * phase);
             }
             Fence<HardEvent::MTE3_V>();
@@ -1342,6 +1521,11 @@ __aicore__ inline void FAMxForwardImpl(const Mxfp8FwdLaunchArgs& args)
 __global__ __aicore__ __mix__(1, 2) void FAMxForward(Mxfp8FwdLaunchArgs args)
 {
     FAMxForwardImpl(args);
+}
+
+__global__ __aicore__ __mix__(1, 2) void FAMxForwardGroupedDecode(Mxfp8FwdLaunchArgs args)
+{
+    FAMxForwardImpl<true>(args);
 }
 
 } // namespace kernel
@@ -1401,7 +1585,9 @@ void fa_mxfp8::mxfp8_launch_forward(aclrtStream stream, uint32_t cores, const Mx
         kernel::FAMxForwardFusionLayout<<<cores, nullptr, stream>>>(fusionArgs);
     } else
 #endif
-    {
+    if (MxGroupedDecode(args.head_dim, args.q_capacity, args.num_heads_q, args.num_heads_kv)) {
+        kernel::FAMxForwardGroupedDecode<<<cores, nullptr, stream>>>(args);
+    } else {
         kernel::FAMxForward<<<cores, nullptr, stream>>>(args);
     }
     // Merge launch is selected statically. Forced

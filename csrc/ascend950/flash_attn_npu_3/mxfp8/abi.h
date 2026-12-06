@@ -34,6 +34,10 @@ constexpr uint32_t kVGroupTokens = 64;   // tokens per pair of V-scale groups
 constexpr uint32_t kDecodeMaxQ = 16;     // auto split only below this live Q
 constexpr uint32_t kAutoSplits = 8;      // auto (num_splits=0) picks at most this
 constexpr uint32_t kMinAutoSplitTiles = 2 * kAutoSplits;
+// One scale fractal has 16 query lanes. Each token in a grouped Decode
+// tile starts on that boundary, even for the last, short group of heads.
+constexpr uint32_t kDecodeHeadShift = 4;
+constexpr uint32_t kDecodeHeadsPerPack = 1U << kDecodeHeadShift;
 
 // Format/mode codes.
 constexpr uint32_t kModeMxfp8Fwd = 1;
@@ -57,6 +61,26 @@ FA3_MX_CONSTEXPR uint64_t CeilDiv64(uint64_t a, uint64_t b)
 {
     return (a + b - 1) / b;
 }
+
+FA3_MX_CONSTEXPR bool MxGroupedDecode(uint32_t dim, uint32_t qCapacity, uint32_t qHeads, uint32_t kvHeads)
+{
+    return dim == 192 && qCapacity > 0 && qCapacity <= kDecodeMaxQ && qHeads > kvHeads;
+}
+
+struct MxDecodeGrid {
+    uint32_t queryCols, tokensPerTile, headsPerKv, packsPerKv, packsPerSequence, tasksPerSequence;
+
+    FA3_MX_CONSTEXPR MxDecodeGrid(uint32_t qCapacity, uint32_t qHeads, uint32_t kvHeads)
+        : queryCols(static_cast<uint32_t>(AlignUp64(qCapacity * kDecodeHeadsPerPack, 32))),
+          tokensPerTile((queryCols < kQBlockRows ? queryCols : kQBlockRows) / kDecodeHeadsPerPack),
+          headsPerKv(qHeads / kvHeads),
+          packsPerKv(static_cast<uint32_t>(CeilDiv64(headsPerKv, kDecodeHeadsPerPack))),
+          packsPerSequence(packsPerKv * kvHeads),
+          tasksPerSequence(packsPerSequence * static_cast<uint32_t>(CeilDiv64(qCapacity, tokensPerTile)))
+    {
+        queryCols = tokensPerTile * kDecodeHeadsPerPack;
+    }
+};
 
 struct MxKeyRange {
     uint32_t begin;
@@ -210,7 +234,7 @@ struct Mxfp8MetadataHeader {
     uint32_t total_tasks;    // grid size: no split -> total_q_blocks*Hq;
                              // split -> total_q_blocks*Hq*num_splits
     uint32_t block_dim;      // hardware AIC cores at plan time
-    uint32_t active_cores;   // cores used by the forward launch
+    uint32_t active_cores;   // core bound for the plan's per-head task grid
     uint32_t combine_cores;  // merge tasks (0 = no split)
     int64_t window_left;
     int64_t window_right;
