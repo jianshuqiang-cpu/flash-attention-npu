@@ -36,6 +36,13 @@ using fa_mxfp8::Mxfp8WorkspaceBytes;
 
 constexpr int64_t kIndexLimit = (int64_t{1} << 29) - 1; // FA4-native address-range bound
 
+// The launch ABI reads E8M0 as raw bytes for either storage dtype.
+#if __has_include(<c10/util/Float8_e8m0fnu.h>)
+constexpr auto kNativeE8m0 = at::ScalarType::Float8_e8m0fnu;
+#else
+constexpr auto kNativeE8m0 = at::kByte;
+#endif
+
 // Public metadata can be prepared before the physical page pool is allocated.
 constexpr uint32_t kUnknownTotalPages = std::numeric_limits<uint32_t>::max();
 
@@ -143,8 +150,8 @@ void ValidateScaleCommon(const at::Tensor& scale, const char* name, const at::Te
     TORCH_CHECK(scale.dim() >= 2, "FA3 MXFP8: ", name, " must have rank >= 2");
     CheckSameNpu(q, scale, name);
     CheckNoGrad(scale, name);
-    TORCH_CHECK(scale.scalar_type() == at::kByte, "FA3 MXFP8: ", name,
-                " must be E8M0 stored as uint8 (torch.uint8 or torch.float8_e8m0fnu)");
+    TORCH_CHECK(scale.scalar_type() == at::kByte || scale.scalar_type() == kNativeE8m0,
+                "FA3 MXFP8: ", name, " must be E8M0 stored as torch.uint8 or torch.float8_e8m0fnu");
     TORCH_CHECK(reinterpret_cast<uintptr_t>(scale.data_ptr()) % 2 == 0, "FA3 MXFP8: ", name,
                 " must begin at an aligned E8M0 pair");
     TORCH_CHECK(scale.stride(-1) == 1 && scale.stride(-2) == 2, "FA3 MXFP8: ", name,
@@ -758,6 +765,7 @@ mxfp8_fwd(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const a
 
 void RegisterMxfp8(pybind11::module_& m)
 {
+    m.attr("_mxfp8_supports_e8m0_scale") = kNativeE8m0 != at::kByte;
     m.def("mxfp8_fwd", &mxfp8_fwd<false>, "MXFP8 attention forward");
     m.def("mxfp8_fwd_512", &mxfp8_fwd<false>, "MXFP8 attention forward with 512-token outer tiles");
     m.def("mxfp8_fwd_paired_q", &mxfp8_fwd<true>, "MXFP8 attention with the FIA prefill local-memory layout");

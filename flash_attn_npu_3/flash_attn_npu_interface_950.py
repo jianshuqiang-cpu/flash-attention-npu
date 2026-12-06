@@ -38,6 +38,7 @@ else:
 _LAYOUT_TND = 0
 _LAYOUT_BSND = 1
 _LAYOUT_BNSD = 2
+_MX_NATIVE_E8M0 = getattr(flash_attn_npu_3_950, "_mxfp8_supports_e8m0_scale", False)
 
 
 def _maybe_contiguous(x):
@@ -538,8 +539,9 @@ def _use_mxfp8(quant_mode, q, k, v, scales):
     return True
 
 
-def _mx_scale_bytes(t):
-    t = t.view(torch.uint8)
+def _mx_prepare_scale(t, raw_e8m0):
+    if not raw_e8m0:
+        t = t.view(torch.uint8)
     # Pair loads require aligned adjacent bytes. clone also realigns an odd offset
     # in an otherwise contiguous slice, for which contiguous() is a no-op.
     if t.ndim < 2:
@@ -550,14 +552,11 @@ def _mx_scale_bytes(t):
         or t.stride(-2) != 2
         or any(stride % 2 for stride in t.stride()[:-2])
     ):
-        t = t.clone(memory_format=torch.contiguous_format)
+        t = t.view(torch.uint8).clone(memory_format=torch.contiguous_format)
     return t
 
 
-@_torch_custom_op_wrapper(
-    "flash_attn_npu_3_950::_mxfp8_forward", mutates_args=(), device_types="npu"
-)
-def _mx_forward_op(
+def _mx_forward_impl(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -616,6 +615,11 @@ def _mx_forward_op(
     )
 
 
+_mx_forward_op = _torch_custom_op_wrapper(
+    "flash_attn_npu_3_950::_mxfp8_forward", mutates_args=(), device_types="npu"
+)(_mx_forward_impl)
+
+
 @_torch_register_fake_wrapper("flash_attn_npu_3_950::_mxfp8_forward")
 def _mx_forward_fake(
     q,
@@ -646,16 +650,7 @@ def _mx_forward_fake(
     return q.new_empty(q.shape, dtype=torch.bfloat16), q.new_empty(lse_shape, dtype=torch.float32)
 
 
-@_torch_custom_op_wrapper(
-    "flash_attn_npu_3_950::_mxfp8_metadata",
-    mutates_args=("out",),
-    device_types="npu",
-    schema="(SymInt batch, SymInt max_q, SymInt max_k, SymInt hq, SymInt hk, SymInt d, "
-    "Tensor? lengths, Tensor? cu_q, SymInt? page_size, bool causal, SymInt left, "
-    "SymInt right, bool has_softcap, SymInt splits, Tensor(a!)? out, Tensor? cu_k, "
-    "Tensor? used_q) -> Tensor?",
-)
-def _mx_metadata_op(
+def _mx_metadata_impl(
     batch,
     max_q,
     max_k,
@@ -697,6 +692,17 @@ def _mx_metadata_op(
         used_q,
     )
     return md if out is None else None
+
+
+_mx_metadata_op = _torch_custom_op_wrapper(
+    "flash_attn_npu_3_950::_mxfp8_metadata",
+    mutates_args=("out",),
+    device_types="npu",
+    schema="(SymInt batch, SymInt max_q, SymInt max_k, SymInt hq, SymInt hk, SymInt d, "
+    "Tensor? lengths, Tensor? cu_q, SymInt? page_size, bool causal, SymInt left, "
+    "SymInt right, bool has_softcap, SymInt splits, Tensor(a!)? out, Tensor? cu_k, "
+    "Tensor? used_q) -> Tensor?",
+)(_mx_metadata_impl)
 
 
 @_torch_register_fake_wrapper("flash_attn_npu_3_950::_mxfp8_metadata")
@@ -772,11 +778,16 @@ def _mx_forward(
     if isinstance(lengths, int):
         batch = q.shape[0] if cu_q is None else cu_q.numel() - 1
         lengths = torch.full((batch,), lengths, dtype=torch.int32, device=q.device)
-    out, lse = _mx_forward_op(
+    eager = q.device.type == "npu" and _can_use_eager_forward(
+        (q, k, v, *scales, cu_q, lengths, page_table, scheduler_metadata, cu_k, used_q)
+    )
+    forward = _mx_forward_impl if eager else _mx_forward_op
+    raw_e8m0 = eager and _MX_NATIVE_E8M0
+    out, lse = forward(
         q,
         k,
         v,
-        *map(_mx_scale_bytes, scales),
+        *(_mx_prepare_scale(scale, raw_e8m0) for scale in scales),
         cu_q,
         lengths,
         _maybe_contiguous(page_table),
@@ -1016,7 +1027,14 @@ def get_scheduler_metadata(
             raise ValueError("unsupported MXFP8 scheduler option")
         if cache_seqlens is None and cu_seqlens_k is None:
             raise ValueError("MXFP8 requires cache_seqlens or cu_seqlens_k")
-        md = _mx_metadata_op(
+        anchor = cache_seqlens if cache_seqlens is not None else cu_seqlens_k
+        prepare = _mx_metadata_op
+        if (
+            _can_use_eager_forward((cache_seqlens, cu_seqlens_q, out, cu_seqlens_k, seqused_q))
+            and anchor.device.type == "npu"
+        ):
+            prepare = _mx_metadata_impl
+        md = prepare(
             batch_size,
             max_seqlen_q,
             max_seqlen_k,

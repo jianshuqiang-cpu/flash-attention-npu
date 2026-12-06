@@ -6,6 +6,7 @@ import math
 import torch
 import pytest
 import torch_npu
+from torch.utils._python_dispatch import TorchDispatchMode
 
 if not torch_npu.npu.is_available() or "Ascend950" not in torch_npu.npu.get_device_name():
     pytest.skip("MXFP8 attention requires Ascend 950", allow_module_level=True)
@@ -320,6 +321,59 @@ def test_d192_grouped_decode_matches_per_head(q_lens, kv_lens, heads, kv_heads, 
     per_head, per_head_lse = call(17)
     assert torch.equal(out, per_head)
     assert torch.equal(lse, per_head_lse)
+
+
+def test_eager_and_dispatched_mxfp8_metadata_forward(monkeypatch):
+    from flash_attn_npu_3 import flash_attn_npu_interface_950 as interface
+
+    q, qs = quant((1, 1, 4, 192), "q", 97)
+    k, ks = quant((2, 128, 2, 192), "k", 98)
+    v, vs = quant(k.shape, "v", 99)
+    table = lengths([[1, 0]])
+    lens = lengths([133])
+    plan_args = (1, 1, 256, 4, 2, 192, lens)
+    options = dict(quant_mode="mxfp8", causal=True, window_size=(511, 0))
+
+    def forward(md, q_scale):
+        return flash_attn_with_kvcache(
+            q, k, v, cache_seqlens=lens, page_table=table, scheduler_metadata=md,
+            q_descale=q_scale, k_descale=ks, v_descale=vs, return_softmax_lse=True, **options,
+        )
+
+    def unexpected_dispatch(*args, **kwargs):
+        pytest.fail("ordinary eager tensors should call the MXFP8 implementation directly")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(interface, "_mx_metadata_op", unexpected_dispatch)
+        patch.setattr(interface, "_mx_forward_op", unexpected_dispatch)
+        md = get_scheduler_metadata(*plan_args, page_size=128, **options)
+        eager = forward(md, qs)
+
+    byte_scale = qs.view(torch.uint8)
+    padded = byte_scale.new_empty(byte_scale.numel() + 1)
+    odd_scale = padded[1:].view(byte_scale.shape)
+    odd_scale.copy_(byte_scale)
+    assert odd_scale.storage_offset() == 1
+    for q_scale in (byte_scale, odd_scale.view(qs.dtype)):
+        assert all(torch.equal(a, b) for a, b in zip(forward(md, q_scale), eager, strict=True))
+
+    class RecordDispatch(TorchDispatchMode):
+        def __init__(self):
+            self.ops = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            self.ops.append(func)
+            return func(*args, **(kwargs or {}))
+
+    lens.fill_(190)
+    refreshed = forward(get_scheduler_metadata(*plan_args, page_size=128, **options), qs)
+    with RecordDispatch() as dispatch:
+        assert get_scheduler_metadata(*plan_args, page_size=128, out=md, **options) is md
+        dispatched = forward(md, qs)
+
+    assert torch.ops.flash_attn_npu_3_950._mxfp8_metadata.default in dispatch.ops
+    assert torch.ops.flash_attn_npu_3_950._mxfp8_forward.default in dispatch.ops
+    assert all(torch.equal(a, b) for a, b in zip(dispatched, refreshed, strict=True))
 
 
 def test_mode_checks_and_empty_rows():
