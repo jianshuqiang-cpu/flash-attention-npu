@@ -420,10 +420,8 @@ std::vector<at::Tensor> mha_fwd(
     }
 
     at::Tensor workspace_tensor;
-    at::Tensor mask_gpu_tensor;
     at::Tensor tiling_gpu_tensor;
     uint8_t* tilingDevice = nullptr;
-    uint8_t* maskDevice = nullptr;
     bool flashDecodeFlag = false;
     bool mlaDecodeGemv = false;
     bool is_local = false;
@@ -474,10 +472,6 @@ std::vector<at::Tensor> mha_fwd(
                     "causal/window-derived layout");
         auto metaBase = static_cast<uint8_t*>(schedMd.data_ptr());
         tilingDevice = metaBase + fa_metadata::TilingOffset(hasMask);
-        if (hasMask) {
-            mask_gpu_tensor = MakeDeviceTriuMask();
-            maskDevice = static_cast<uint8_t*>(mask_gpu_tensor.data_ptr());
-        }
         int64_t wsBase = static_cast<int64_t>(fa_metadata::WorkSpaceSize(blockDim));
         int64_t wsSplit = 0;
         if (paged_KV && is_varlen_q && !is_local) {
@@ -711,12 +705,8 @@ std::vector<at::Tensor> mha_fwd(
         tiling_cpu_ptr->set_mm2OutSize(mm2OutSize);
         tiling_cpu_ptr->set_UpdateSize(UpdateSize);
         tiling_cpu_ptr->set_workSpaceSize(workSpaceSize);
-        if (is_causal || is_local) {
-            mask_gpu_tensor = MakeDeviceTriuMask();
-        }
         tiling_gpu_tensor = tiling_cpu_tensor.to(at::Device(at::kPrivateUse1));
         tilingDevice = static_cast<uint8_t*>(tiling_gpu_tensor.data_ptr());
-        maskDevice = (is_causal || is_local) ? static_cast<uint8_t*>(mask_gpu_tensor.data_ptr()) : nullptr;
     }
 
     at::Tensor seqlenk_gpu_tensor;
@@ -784,7 +774,7 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.vDevice = vDevice;
     fwd_args.kNewDevice = appendKV ? static_cast<uint8_t*>(k_new_.value().data_ptr()) : nullptr;
     fwd_args.vNewDevice = appendKV ? static_cast<uint8_t*>(v_new_.value().data_ptr()) : nullptr;
-    fwd_args.maskDevice = maskDevice;
+    fwd_args.maskDevice = nullptr;
     fwd_args.blockTableDevice = blockTableDevice;
     fwd_args.oDevice = oDevice;
     fwd_args.softmaxLseDevice = softmaxLseDevice;

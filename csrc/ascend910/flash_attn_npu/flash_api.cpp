@@ -406,7 +406,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
                     "causal/window-derived layout");
         auto metaBase = static_cast<uint8_t*>(schedMd.data_ptr());
         tilingDevice = metaBase + fa_metadata::TilingOffset(hasMask);
-        if (hasMask) {
+        if (is_local) {
             mask_gpu_tensor = MakeDeviceTriuMask();
             maskDevice = static_cast<uint8_t*>(mask_gpu_tensor.data_ptr());
         }
@@ -581,7 +581,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
         } else if (is_causal) {
             tiling_cpu_ptr->set_maskType(static_cast<uint32_t>(FaiKenel::MaskType::MASK_CAUSAL));
         }
-        if (is_causal || is_local) {
+        if (is_local) {
             mask_gpu_tensor = MakeDeviceTriuMask();
             maskDevice = static_cast<uint8_t*>(mask_gpu_tensor.data_ptr());
         }
@@ -767,7 +767,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
                     "causal/window-derived layout");
         auto metaBase = static_cast<uint8_t*>(schedMd.data_ptr());
         tilingDevice = metaBase + fa_metadata::TilingOffset(hasMask);
-        if (hasMask) {
+        if (is_local) {
             mask_gpu_tensor = MakeDeviceTriuMask();
             maskDevice = static_cast<uint8_t*>(mask_gpu_tensor.data_ptr());
         }
@@ -780,7 +780,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
                                  has_dropout ? static_cast<uint8_t*>(const_cast<void*>(drop_mask_npu_tensor.data_ptr()))
                                              : nullptr);
     } else {
-        if (is_causal || is_local) {
+        if (is_local) {
             mask_gpu_tensor = MakeDeviceTriuMask();
             maskDevice = static_cast<uint8_t*>(const_cast<void*>(mask_gpu_tensor.data_ptr()));
         }
@@ -1070,7 +1070,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
                     "causal/window-derived layout");
         auto metaBase = static_cast<uint8_t*>(schedMd.data_ptr());
         tilingDevice = metaBase + fa_metadata::TilingOffset(hasMask);
-        if (hasMask) {
+        if (is_local) {
             mask_gpu_tensor = MakeDeviceTriuMask();
             maskDevice = static_cast<uint8_t*>(mask_gpu_tensor.data_ptr());
         }
@@ -1215,7 +1215,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
         tilingDevice = static_cast<uint8_t*>(const_cast<void*>(tiling_gpu_tensor.data_ptr()));
 
         // attention mask
-        if (is_causal || is_local) {
+        if (is_local) {
             mask_gpu_tensor = MakeDeviceTriuMask();
             maskDevice = static_cast<uint8_t*>(const_cast<void*>(mask_gpu_tensor.data_ptr()));
         }

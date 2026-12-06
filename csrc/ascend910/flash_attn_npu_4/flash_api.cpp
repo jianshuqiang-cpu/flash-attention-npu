@@ -664,7 +664,7 @@ std::vector<at::Tensor> mha_fwd(
         tilingDevice = static_cast<uint8_t*>(tiling_gpu_tensor.data_ptr());
     }
 
-    if (is_causal || is_local) {
+    if (is_local) {
         mask_gpu_tensor = MakeDeviceTriuMask();
         maskDevice = static_cast<uint8_t*>(mask_gpu_tensor.data_ptr());
     }
