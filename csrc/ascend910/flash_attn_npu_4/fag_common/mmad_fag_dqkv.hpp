@@ -14,7 +14,7 @@
 #define FAG_COMMON_GEMM_BLOCK_MMAD_FAG_DQKV_HPP
 
 #include "catlass/catlass.hpp"
-#include "catlass/arch/resource.hpp"
+#include "../bwd_resource.hpp"
 #include "catlass/coord.hpp"
 #include "catlass/gemm_coord.hpp"
 #include "catlass/gemm/dispatch_policy.hpp"
@@ -92,11 +92,9 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
         (L0TileShape::M == 128) && (L0TileShape::N == 192) && (L0TileShape::K == 64) && (L1A_STAGES == 2) &&
         (L1B_STAGES == 1);
 
-    // Borrow only for the MLA slot pipeline; other paths retain the legacy
-    // resource construction and its synchronization behavior.
-    using ResourceStorage =
-        std::conditional_t<ENABLE_MLA_ALIGNED192_L1_TILES, Arch::Resource<ArchTag>*, Arch::Resource<ArchTag>>;
-    ResourceStorage resource;
+    // Stateless Cube-only resource handle (no per-GEMM TPipe construction or
+    // destructor BAR.ALL); WaitFlag drains all L1/L0/FIX events explicitly.
+    Arch::BackwardCubeResource910<ArchTag>* resource;
     uint32_t l1BufAddrStart;
     uint32_t eventIdStart;
 
@@ -125,26 +123,15 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
     static_assert(L0C_TILE_SIZE <= L0C_SIZE, "L0TileShape exceeding the L0C space!");
 
     CATLASS_DEVICE
-    BlockMmadFAG(Arch::Resource<ArchTag>& ArchResource, uint32_t l1BufAddrStart_ = 0,
+    BlockMmadFAG(Arch::BackwardCubeResource910<ArchTag>& ArchResource, uint32_t l1BufAddrStart_ = 0,
                  uint32_t eventIdStart_ = 0) // eventIdStart给0或4
-    {
-        if constexpr (ENABLE_MLA_ALIGNED192_L1_TILES) {
-            resource = &ArchResource;
-        } else {
-            resource = ArchResource;
-        }
-        l1BufAddrStart = l1BufAddrStart_;
-        eventIdStart = eventIdStart_;
-    }
+        : resource(&ArchResource), l1BufAddrStart(l1BufAddrStart_), eventIdStart(eventIdStart_)
+    {}
 
     CATLASS_DEVICE
-    Arch::Resource<ArchTag>& GetResource()
+    Arch::BackwardCubeResource910<ArchTag>& GetResource()
     {
-        if constexpr (ENABLE_MLA_ALIGNED192_L1_TILES) {
-            return *resource;
-        } else {
-            return resource;
-        }
+        return *resource;
     }
 
     CATLASS_DEVICE
@@ -233,6 +220,8 @@ struct BlockMmadFAG<MmadAtlasA2FagdQKV<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_FLA
                 slots->l0AIndex = l0AListId;
                 slots->l0BIndex = l0BListId;
             } else {
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
                 WaitFlag();
             }
             return;

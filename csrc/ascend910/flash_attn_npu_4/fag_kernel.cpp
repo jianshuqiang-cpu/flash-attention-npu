@@ -13,6 +13,7 @@
 #include "catlass/arch/arch.hpp"
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
+#include "bwd_resource.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/epilogue/block/block_epilogue.hpp"
 #include "catlass/gemm/gemm_type.hpp"
@@ -578,7 +579,7 @@ class FlashAttentionScoreGrad {
         return batchOffset + token * strides.sequence + head * strides.head;
     }
 
-    __aicore__ inline void ComputeMM1(DBParams& dbParam)
+    __aicore__ inline void ComputeMM1(DBParams& dbParam, Arch::BackwardCubeResource910<ArchTag>& cubeResource)
     {
         pingpongIdx = dbParam.taskId % 2;
         dbParam.actualS1Len = s1;
@@ -626,7 +627,7 @@ class FlashAttentionScoreGrad {
         LayoutC layoutC1{actualBlockShape1.m(), actualBlockShape1.n(), dbParam.s2CvExtendAlign};
 
         {
-            BlockMmad blockMmadDyV(resource);
+            BlockMmad blockMmadDyV(cubeResource);
             blockMmadDyV(dxGm[specify_for_v_aTensorOffsetCv], layoutA1, valueGm[specify_for_v_bTensorOffsetCv],
                          layoutB1, mm1WorkspaceGm[pingpongIdx * cubeBaseMN], layoutC1, actualBlockShape1, true,
                          !shortHeadSchedule && !USE_MLA_CUBE_SLOTS, mm1IsNZOut, slots);
@@ -642,14 +643,15 @@ class FlashAttentionScoreGrad {
         LayoutA layoutA{actualBlockShape.m(), actualBlockShape.k(), inputStrides.q.sequence};
         LayoutB layoutB{actualBlockShape.k(), actualBlockShape.n(), inputStrides.k.sequence};
         LayoutC layoutC{actualBlockShape.m(), actualBlockShape.n(), dbParam.s2CvExtendAlign};
-        BlockMmad blockMmadQk(resource);
+        BlockMmad blockMmadQk(cubeResource);
         blockMmadQk(queryGm[InputOffset(inputStrides.q, dbParam, true)], layoutA,
                     keyGm[InputOffset(inputStrides.k, dbParam, false)], layoutB,
                     mm2WorkspaceGm[pingpongIdx * cubeBaseMN], layoutC, actualBlockShape,
                     !shortHeadSchedule && !USE_MLA_CUBE_SLOTS, true, mm1IsNZOut, slots);
     }
 
-    __aicore__ inline void ComputeMMDqkv(DBParams& dbParam, int64_t nextBlockId)
+    __aicore__ inline void ComputeMMDqkv(DBParams& dbParam, int64_t nextBlockId,
+                                         Arch::BackwardCubeResource910<ArchTag>& cubeResource)
     {
         auto* slots = USE_MLA_CUBE_SLOTS ? &mlaCubeSlots : nullptr;
         pingpongIdx = dbParam.taskId % 2;
@@ -722,7 +724,7 @@ class FlashAttentionScoreGrad {
         LayoutB2 layoutB1{actualBlockShape1.k(), actualBlockShape1.n(), inputStrides.k.sequence};
         LayoutC2 layoutC1{actualBlockShape1.m(), actualBlockShape1.n(), dqKc};
         {
-            BlockMmad2 blockMmad2(resource);
+            BlockMmad2 blockMmad2(cubeResource);
             blockMmad2(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2], keyGm[InputOffset(inputStrides.k, dbParam, false)],
                        dqWorkSpaceGm[dqOffset], layoutA1, layoutB1, layoutC1, actualBlockShape1, accumulateDq,
                        0xffffffffU, nzColumnRows, slots);
@@ -733,7 +735,7 @@ class FlashAttentionScoreGrad {
             AscendC::PipeBarrier<PIPE_MTE3>();
         }
 
-        BlockMmad3 blockMmad3(resource, 0, 4);
+        BlockMmad3 blockMmad3(cubeResource, 0, 4);
         // ///////////////////////////////////////////////////////////////
         // // left [B, N2, G, S1, S2] right [B, N2, 1, S1, D] output [B, N2, G, S2, D]
         GemmCoord actualBlockShape2(dbParam.s2CvExtend, d, dbParam.s1CvExtend);
@@ -762,7 +764,8 @@ class FlashAttentionScoreGrad {
                    nzColumnRows, slots);
     }
 
-    __aicore__ inline void DTMComputeMMDqkv(DBParams& dbParam, int64_t nextBlockId)
+    __aicore__ inline void DTMComputeMMDqkv(DBParams& dbParam, int64_t nextBlockId,
+                                            Arch::BackwardCubeResource910<ArchTag>& cubeResource)
     {
         pingpongIdx = dbParam.taskId % 2;
         int64_t dqOffset = 0;
@@ -807,7 +810,7 @@ class FlashAttentionScoreGrad {
         LayoutB2 layoutB1{actualBlockShape1.k(), actualBlockShape1.n(), inputStrides.k.sequence};
         LayoutC2 layoutC1{actualBlockShape1.m(), actualBlockShape1.n(), dqKc};
         {
-            BlockMmad2 blockMmad2(resource);
+            BlockMmad2 blockMmad2(cubeResource);
             if (dbParam.dqGroupId[cCubeBlockIdx] == OUTIDX) {
                 blockMmad2(mulWorkSpaceGm[pingpongIdx * cubeBaseMN * 2],
                            keyGm[InputOffset(inputStrides.k, dbParam, false)], dqWorkSpaceGm[dqOffset], layoutA1,
@@ -822,7 +825,7 @@ class FlashAttentionScoreGrad {
         // dq GM write done; blockMmad3 reuses same L1
         AscendC::PipeBarrier<PIPE_MTE3>();
 
-        BlockMmad3 blockMmad3(resource, 0, 4);
+        BlockMmad3 blockMmad3(cubeResource, 0, 4);
 
         ///////////////////////////////////////////////////////////////
         // Matmal4 dk
@@ -876,6 +879,7 @@ class FlashAttentionScoreGrad {
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIC>(FAGKernelParams const& params)
     {
+        Arch::BackwardCubeResource910<ArchTag> cubeResource;
         __gm__ FAGTilingData* fagTilingData = reinterpret_cast<__gm__ FAGTilingData*>(params.tiling);
         cCubeBlockIdx = AscendC::GetBlockIdx();
         cBlockIdx = cCubeBlockIdx * 2;
@@ -892,7 +896,7 @@ class FlashAttentionScoreGrad {
 
         dbParams[0].taskId = 0;
         if (dbParams[0].blockId != -1) {
-            ComputeMM1(dbParams[0]);
+            ComputeMM1(dbParams[0], cubeResource);
             AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_C1_V1_FLAG[dbParams[0].taskId]);
         }
 
@@ -901,7 +905,7 @@ class FlashAttentionScoreGrad {
         if constexpr (IS_DTM == ENABLE) {
             extraLoopNum = 2;
         }
-        event_t eventIdMte1ToMte2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(AscendC::HardEvent::MTE1_MTE2));
+        constexpr event_t eventIdMte1ToMte2 = EVENT_ID0;
         while (extraLoopNum >= 0) {
             isFinish = false;
             startCoreId = 0;
@@ -910,13 +914,13 @@ class FlashAttentionScoreGrad {
             }
             dbParams[taskId % 3].taskId = taskId;
             if (dbParams[taskId % 3].blockId != -1) {
-                ComputeMM1(dbParams[taskId % 3]);
+                ComputeMM1(dbParams[taskId % 3], cubeResource);
                 AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_C1_V1_FLAG[dbParams[taskId % 3].taskId % 2]);
             }
             if (taskId > 0 && dbParams[(taskId - 1) % 3].blockId != -1) {
                 if constexpr (IS_DTM != ENABLE) {
                     AscendC::CrossCoreWaitFlag(SYNC_V1_C2_FLAG[dbParams[(taskId - 1) % 3].taskId % 2]);
-                    ComputeMMDqkv(dbParams[(taskId - 1) % 3], dbParams[(taskId) % 3].blockId);
+                    ComputeMMDqkv(dbParams[(taskId - 1) % 3], dbParams[(taskId) % 3].blockId, cubeResource);
                     if (dbParams[(taskId) % 3].blockId == -1) {
                         AscendC::CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(
                             SYNC_C2_V1_FLAG[dbParams[(taskId - 1) % 3].taskId % 2]);
@@ -930,7 +934,7 @@ class FlashAttentionScoreGrad {
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(static_cast<int32_t>(eventIdMte1ToMte2));
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(static_cast<int32_t>(eventIdMte1ToMte2));
                     CrossCoreWaitFlag(SYNC_V1_C2_FLAG[dbParams[(taskId - 1) % 3].taskId % 2]);
-                    DTMComputeMMDqkv(dbParams[(taskId - 1) % 3], dbParams[(taskId) % 3].blockId);
+                    DTMComputeMMDqkv(dbParams[(taskId - 1) % 3], dbParams[(taskId) % 3].blockId, cubeResource);
                     CrossCoreSetFlag<SYNC_MODE2, PIPE_FIX>(SYNC_C2_V1_FLAG[dbParams[(taskId - 1) % 3].taskId % 2]);
                 }
                 if (taskId > 1) {
@@ -955,6 +959,7 @@ class FlashAttentionScoreGrad {
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIV>(FAGKernelParams const& params)
     {
+        Arch::Resource<ArchTag> resource;
         cBlockIdx = AscendC::GetBlockIdx();
         cCubeBlockIdx = cBlockIdx / 2;
         cSubIdx = cBlockIdx % 2;
@@ -1075,7 +1080,6 @@ class FlashAttentionScoreGrad {
     }
 
   private:
-    Arch::Resource<ArchTag> resource;
     constexpr static uint64_t SYNC_MODE2 = 2;
     static constexpr uint64_t SYNC_V1_C2_FLAG[3] = {4, 5, 6};
     static constexpr uint64_t SYNC_C1_V1_FLAG[3] = {1, 2, 3};

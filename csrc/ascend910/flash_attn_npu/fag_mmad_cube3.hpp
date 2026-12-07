@@ -14,7 +14,7 @@
 #define CATLASS_MATMUL_BLOCK_BLOCK_MMAD_FAG_CUBE3_HPP
 
 #include "catlass/catlass.hpp"
-#include "catlass/arch/resource.hpp"
+#include "bwd_resource.hpp"
 #include "catlass/coord.hpp"
 #include "catlass/gemm/dispatch_policy.hpp"
 #include "catlass/gemm/helper.hpp"
@@ -84,7 +84,8 @@ struct BlockMmad<MmadAtlasA2FAGCube3, L1TileShape_, L0TileShape_, AType_, BType_
 
     /// Construct
     CATLASS_DEVICE
-    BlockMmad(Arch::Resource<ArchTag>& resource, uint64_t nheadsIn, uint64_t nheadsKIn, uint64_t headDimIn)
+    BlockMmad(Arch::BackwardCubeResource910<ArchTag>& resource, uint64_t nheadsIn, uint64_t nheadsKIn,
+              uint64_t headDimIn)
     {
         nheads = nheadsIn;
         nheads_k = nheadsKIn;

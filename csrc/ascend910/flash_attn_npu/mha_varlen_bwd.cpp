@@ -13,6 +13,7 @@
 #include "catlass/arch/arch.hpp"
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
+#include "bwd_resource.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/epilogue/block/block_epilogue.hpp"
 #include "fag_epilogue_pre.hpp"
@@ -179,9 +180,10 @@ class FAGKernel {
         uint32_t pingpongFlagL0B = 0;
         uint32_t pingpongFlagC = 0;
 
-        BlockMmadFAGCube1 blockMmadFAGCube1(resource, nheads, nheads_k, headdim);
-        BlockMmadFAGCube2 blockMmadFAGCube2(resource, nheads, nheads_k, headdim);
-        BlockMmadFAGCube3 blockMmadFAGCube3(resource, nheads, nheads_k, headdim);
+        Arch::BackwardCubeResource910<ArchTag> cubeResource;
+        BlockMmadFAGCube1 blockMmadFAGCube1(cubeResource, nheads, nheads_k, headdim);
+        BlockMmadFAGCube2 blockMmadFAGCube2(cubeResource, nheads, nheads_k, headdim);
+        BlockMmadFAGCube3 blockMmadFAGCube3(cubeResource, nheads, nheads_k, headdim);
 
         while (running) {
             cubeAddrInfo[taskId % 2].taskId = taskId;
@@ -253,6 +255,7 @@ class FAGKernel {
             seq_k_len = tilingData->t2 / batch;
         }
 
+        Arch::Resource<ArchTag> resource;
         struct VecAddrInfo vecAddrInfo;
         AscendC::TPipe pipePre;
         EpilogueFAGPre epilogueFagPre(resource, &pipePre, params.dq, params.dk, params.dv, nullptr, params.workspace,
@@ -338,9 +341,6 @@ class FAGKernel {
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID5);
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID6);
     }
-
-  private:
-    Arch::Resource<ArchTag> resource;
 };
 
 template <typename InputDtype = half, MaskType maskType = MaskType::NO_MASK, InputLayout inputLayout = InputLayout::TND,

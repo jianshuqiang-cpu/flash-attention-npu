@@ -14,7 +14,7 @@
 #define FAG_COMMON_GEMM_BLOCK_MMAD_FAG_SDP_HPP
 
 #include "catlass/catlass.hpp"
-#include "catlass/arch/resource.hpp"
+#include "../bwd_resource.hpp"
 #include "catlass/coord.hpp"
 #include "catlass/gemm_coord.hpp"
 #include "../../flash_attn_npu/fag_block.h"
@@ -91,11 +91,9 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
         (BlockTileShape::M == 512) && (BlockTileShape::N == 512) && (BlockTileShape::K == 192) &&
         (L1TileShape::M == 128) && (L1TileShape::N == 512) && (L1TileShape::K == 192) && (L0TileShape::M == 128) &&
         (L0TileShape::N == 128) && (L0TileShape::K == 96) && (L1A_STAGES == 4) && (L1B_STAGES == 1);
-    // Only the MLA slot pipeline owns all dependencies explicitly. Preserve
-    // the legacy resource construction on the other GEMM paths.
-    using ResourceStorage =
-        std::conditional_t<ENABLE_MLA_ALIGNED192_L1_CACHE, Arch::Resource<ArchTag>*, Arch::Resource<ArchTag>>;
-    ResourceStorage resource;
+    // Stateless Cube-only resource handle (no per-GEMM TPipe construction or
+    // destructor BAR.ALL); WaitFlag owns all L1/L0/FIX synchronization explicitly.
+    Arch::BackwardCubeResource910<ArchTag>* resource;
     static constexpr bool ENABLE_A_TILED_B_TILED =
         (BlockTileShape::M > L1TileShape::M) && (BlockTileShape::N > L1TileShape::N) &&
         (BlockTileShape::K > L1TileShape::K) && (L1A_STAGES == 2) && (L1B_STAGES == 2);
@@ -131,23 +129,16 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
 
     /// Construct
     CATLASS_DEVICE
-    BlockMmadFagSdp(Arch::Resource<ArchTag>& ArchResource, uint32_t l1BufAddrStart = 0)
+    BlockMmadFagSdp(Arch::BackwardCubeResource910<ArchTag>& ArchResource, uint32_t l1BufAddrStart = 0)
+        : resource(&ArchResource)
     {
-        if constexpr (ENABLE_MLA_ALIGNED192_L1_CACHE) {
-            resource = &ArchResource;
-        } else {
-            resource = ArchResource;
-        }
+        (void)l1BufAddrStart;
     }
 
     CATLASS_DEVICE
-    Arch::Resource<ArchTag>& GetResource()
+    Arch::BackwardCubeResource910<ArchTag>& GetResource()
     {
-        if constexpr (ENABLE_MLA_ALIGNED192_L1_CACHE) {
-            return *resource;
-        } else {
-            return resource;
-        }
+        return *resource;
     }
 
     CATLASS_DEVICE
@@ -226,11 +217,25 @@ struct BlockMmadFagSdp<MmadAtlasA2FagSdp<L1A_STAGES_, L1B_STAGES_, ENABLE_UNIT_F
     CATLASS_DEVICE
     void WaitFlag(bool drainFix = true)
     {
+        if constexpr (ENABLE_A_B_FullLoad) {
+            // GemmABFullLoad reads resident L1A/L1B via MTE1 without per-tile
+            // MTE1->MTE2 handshakes; drain before the next GEMM overwrites L1.
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+        }
+
         if constexpr (ENABLE_A_TILED_B_FullLoad || ENABLE_MLA_ALIGNED192_L1_CACHE || ENABLE_A_TILED_B_TILED ||
                       ENABLE_A_TILED_B_K_TILED) {
             for (uint32_t i = 0; i < L1A_STAGES; i++) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[i]);
             }
+        }
+
+        if constexpr (ENABLE_A_TILED_B_FullLoad) {
+            // L1B stays resident across M tiles without per-tile MTE1->MTE2
+            // handshakes; drain before the next GEMM overwrites L1B.
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
         }
 
         if constexpr (ENABLE_A_TILED_B_TILED || ENABLE_A_TILED_B_K_TILED) {
