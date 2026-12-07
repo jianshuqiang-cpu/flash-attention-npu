@@ -9,8 +9,10 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
+#include "../fa_aicpu_profile.hpp"
 #include "acl/acl.h"
 #define FLASH_ATTN_MXFP8_HOST_ONLY
 #include "abi.h"
@@ -33,6 +35,7 @@ using fa_mxfp8::Mxfp8FwdLaunchArgs;
 using fa_mxfp8::Mxfp8MetadataArgs;
 using fa_mxfp8::Mxfp8MetadataBytes;
 using fa_mxfp8::Mxfp8WorkspaceBytes;
+using fa3_profile::TensorPtr;
 
 constexpr int64_t kIndexLimit = (int64_t{1} << 29) - 1; // FA4-native address-range bound
 
@@ -447,6 +450,30 @@ Mxfp8MetadataArgs MakeMetadataArgs(const FwdGeometry& g, const std::optional<at:
     return args;
 }
 
+fa3_profile::TensorInfo MetadataProfile(const Mxfp8MetadataArgs& args, const at::Tensor& plan,
+                                       const std::optional<at::Tensor>& cuSeqQ,
+                                       const std::optional<at::Tensor>& cacheLen,
+                                       const std::optional<at::Tensor>& cuSeqK,
+                                       const std::optional<at::Tensor>& usedQ)
+{
+    return fa3_profile::TensorInfo(
+        "ComputeMxfp8Metadata",
+        {{"cu_seqlens_q", TensorPtr(cuSeqQ)}, {"cu_seqlens_k", TensorPtr(cuSeqK)}, {"seqused_q", TensorPtr(usedQ)},
+         {"cache_seqlens", TensorPtr(cacheLen)}},
+        {&plan}, [&](std::ostream& fields) {
+            fields << "\"quant_mode\":\"mxfp8\",\"batch_size\":" << args.batch
+                   << ",\"max_seqlen_q\":" << args.q_capacity << ",\"max_seqlen_k\":" << args.kv_capacity
+                   << ",\"num_heads_q\":" << args.num_heads_q << ",\"num_heads_kv\":" << args.num_heads_kv
+                   << ",\"headdim\":" << args.head_dim << ",\"causal\":" << static_cast<bool>(args.causal)
+                   << ",\"window_size\":[" << args.window_left << ',' << args.window_right << ']'
+                   << ",\"has_softcap\":" << static_cast<bool>(args.has_softcap)
+                   << ",\"num_splits\":" << args.num_splits;
+            if (args.page_size != 0) {
+                fields << ",\"page_size\":" << args.page_size;
+            }
+        });
+}
+
 Mxfp8FwdLaunchArgs MakeLaunchArgs(const FwdGeometry& g, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
                                   const at::Tensor& qScale, const at::Tensor& kScale, const at::Tensor& vScale,
                                   const at::Tensor& out, const at::Tensor& lse,
@@ -643,8 +670,11 @@ at::Tensor mxfp8_get_scheduler_metadata(int64_t batchSize, int64_t maxSeqlenQ, i
     // the prior valid plan byte-for-byte intact on rejection; create must
     // leave a deterministic invalid plan.
     metaArgs.op_kind = out.has_value() ? kOpRefresh : kOpCreate;
-    auto metadataTask = [handle, metaArgs]() mutable -> int {
-        fa_mxfp8::mxfp8_launch_metadata(handle, metaArgs);
+    auto profile = MetadataProfile(metaArgs, plan, cuSeqQ, cacheLen, cuSeqK, usedQ);
+    auto metadataTask = [handle, metaArgs, profile = std::move(profile)]() mutable -> int {
+        fa3_profile::LaunchAicpuWithProfile(profile, [&] {
+            fa_mxfp8::mxfp8_launch_metadata(handle, metaArgs);
+        });
         return 0;
     };
     RecordStream(plan, stream);
@@ -731,11 +761,45 @@ mxfp8_fwd(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const a
     Mxfp8FwdLaunchArgs launchArgs = MakeLaunchArgs(g, q, k, v, qScale, kScale, vScale, outTensor, lseTensor, pageTable,
                                                    metadata, workspace, blockDim, cores);
 
-    auto launch = [handle, createPlan, metaArgs, cores, launchArgs]() mutable -> int {
+    const auto* lse = g.returnLse ? &lseTensor : nullptr;
+    fa3_profile::TensorInfo profile(
+        "forward",
+        {{"q", &q}, {g.paged ? "k_cache" : "k", &k}, {g.paged ? "v_cache" : "v", &v},
+         {"cu_seqlens_q", TensorPtr(cuSeqQ)}, {"cu_seqlens_k", TensorPtr(cuSeqK)}, {"seqused_q", TensorPtr(usedQ)},
+         {"cache_seqlens", TensorPtr(cacheLen)}, {"page_table", TensorPtr(pageTable)},
+         {"q_descale", &qScale}, {"k_descale", &kScale}, {"v_descale", &vScale},
+         {"scheduler_metadata", TensorPtr(schedulerMetadata)}},
+        {&outTensor, lse}, [&](std::ostream& fields) {
+            fields << "\"quant_mode\":\"" << (PairedQueryHeads ? "mxfp8_paired_q" : "mxfp8")
+                   << "\",\"softmax_scale\":";
+            fa3_profile::WriteFloat(fields, launchArgs.softmax_scale);
+            fields << ",\"causal\":" << causal << ",\"window_size\":[" << windowLeft << ',' << windowRight
+                   << "],\"softcap\":";
+            fa3_profile::WriteFloat(fields, launchArgs.softcap);
+            fields << ",\"num_splits\":" << numSplits << ",\"return_softmax_lse\":" << returnLse
+                   << ",\"max_seqlen_q\":" << maxSeqlenQ << ",\"max_seqlen_k\":" << maxSeqlenK;
+        });
+    auto metadataProfile = createPlan ? MetadataProfile(metaArgs, metadata, cuSeqQ, cacheLen, cuSeqK, usedQ)
+                                      : fa3_profile::TensorInfo{};
+    // Only plans that can contain multiple splits need a merge launch.
+    const bool launchMerge = g.splitCapacity > 1;
+    auto mergeProfile = launchMerge ? fa3_profile::TensorInfo({&metadata, &workspace}, {&outTensor, lse})
+                                    : fa3_profile::TensorInfo{};
+    auto launch = [handle, createPlan, metaArgs, cores, launchArgs, launchMerge, profile = std::move(profile),
+                   metadataProfile = std::move(metadataProfile), mergeProfile = std::move(mergeProfile)]() mutable -> int {
         if (createPlan) {
-            fa_mxfp8::mxfp8_launch_metadata(handle, metaArgs);
+            fa3_profile::LaunchAicpuWithProfile(metadataProfile, [&] {
+                fa_mxfp8::mxfp8_launch_metadata(handle, metaArgs);
+            });
         }
-        fa_mxfp8::mxfp8_launch_forward(handle, cores, launchArgs, PairedQueryHeads);
+        profile(handle, cores, [&] {
+            fa_mxfp8::mxfp8_launch_forward(handle, cores, launchArgs, PairedQueryHeads);
+        });
+        if (launchMerge) {
+            mergeProfile(handle, launchArgs.block_dim, [&] {
+                fa_mxfp8::mxfp8_launch_merge(handle, launchArgs);
+            });
+        }
         return 0;
     };
     // Record every buffer before enqueue. If the second launch fails, the

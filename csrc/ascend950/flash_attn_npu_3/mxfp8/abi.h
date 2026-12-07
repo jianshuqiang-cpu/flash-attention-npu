@@ -449,11 +449,12 @@ static_assert(std::is_trivially_copyable<Mxfp8MetadataArgs>::value, "Mxfp8Metada
 // Cross-TU entry points.
 // ---------------------------------------------------------------------------
 
-// Both launch stubs live in kernel.cpp.
+// The launch stubs live in kernel.cpp.
 void mxfp8_launch_metadata(aclrtStream stream, Mxfp8MetadataArgs& args);
 
 bool mxfp8_has_fusion_layout();
 void mxfp8_launch_forward(aclrtStream stream, uint32_t cores, const Mxfp8FwdLaunchArgs& args, bool pairedQueryHeads);
+void mxfp8_launch_merge(aclrtStream stream, const Mxfp8FwdLaunchArgs& args);
 
 #undef FA3_MX_CONSTEXPR
 } // namespace fa_mxfp8

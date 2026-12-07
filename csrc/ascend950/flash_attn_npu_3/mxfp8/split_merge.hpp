@@ -36,14 +36,6 @@ namespace fa_mxfp8 {
 namespace kernel {
 
 // ---------------------------------------------------------------------------
-// Only schedules with multiple split slots can need the merge kernel.
-// ---------------------------------------------------------------------------
-inline bool MergeLaunchNeeded(const Mxfp8FwdLaunchArgs& args)
-{
-    return args.split_capacity > 1;
-}
-
-// ---------------------------------------------------------------------------
 // Compile-time UB layout (per AIV, D192 worst case; independent of num_splits).
 // Total 128,256 B per AIV.
 //

@@ -53,25 +53,3 @@ namespace fa3_profile __attribute__((visibility("hidden"))) {
     }
 
 } // namespace fa3_profile
-
-extern "C" aclError __real_aclrtLaunchKernelWithConfig(aclrtFuncHandle function, uint32_t blocks, aclrtStream stream,
-                                                       aclrtLaunchKernelCfg* config, aclrtArgsHandle args,
-                                                       void* reserve);
-
-// setup.py wraps only calls made from this extension to the ACL function.
-extern "C" __attribute__((visibility("hidden"))) aclError
-__wrap_aclrtLaunchKernelWithConfig(aclrtFuncHandle function, uint32_t blocks, aclrtStream stream,
-                                   aclrtLaunchKernelCfg* config, aclrtArgsHandle args, void* reserve)
-{
-    const auto launch = [&] {
-        return __real_aclrtLaunchKernelWithConfig(function, blocks, stream, config, args, reserve);
-    };
-    const auto* profile = std::exchange(fa3_profile::pending_aicpu_profile, nullptr);
-    if (profile == nullptr) {
-        return launch();
-    }
-
-    aclError status = ACL_SUCCESS;
-    (*profile)(stream, blocks, [&] { status = launch(); });
-    return status;
-}

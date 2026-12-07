@@ -1590,13 +1590,11 @@ void fa_mxfp8::mxfp8_launch_forward(aclrtStream stream, uint32_t cores, const Mx
     } else {
         kernel::FAMxForward<<<cores, nullptr, stream>>>(args);
     }
-    // Merge launch is selected statically. Forced
-    // splits always merge; auto split can only be effective for decode-shaped
-    // Q; ordinary long auto Prefill launches no merge kernel at all. The
-    // merge kernel itself re-checks the plan and idles when it says no merge.
-    if (fa_mxfp8::kernel::MergeLaunchNeeded(args)) {
-        fa_mxfp8::kernel::FAMxMerge<<<args.block_dim, nullptr, stream>>>(args);
-    }
+}
+
+void fa_mxfp8::mxfp8_launch_merge(aclrtStream stream, const Mxfp8FwdLaunchArgs& args)
+{
+    kernel::FAMxMerge<<<args.block_dim, nullptr, stream>>>(args);
 }
 
 void fa_mxfp8::mxfp8_launch_metadata(aclrtStream stream, Mxfp8MetadataArgs& args)

@@ -158,6 +158,10 @@ inline aclDataType ProfileDataType(at::ScalarType type)
         return ACL_BF16;
     case at::ScalarType::Float8_e4m3fn:
         return ACL_FLOAT8_E4M3FN;
+#if __has_include(<c10/util/Float8_e8m0fnu.h>)
+    case at::ScalarType::Float8_e8m0fnu:
+        return ACL_FLOAT8_E8M0;
+#endif
     case at::kFloat:
         return ACL_FLOAT;
     case at::kInt:
@@ -191,6 +195,8 @@ struct TensorArgument {
 
 class TensorInfo {
   public:
+    TensorInfo() = default;
+
     TensorInfo(std::initializer_list<const at::Tensor*> inputs, std::initializer_list<const at::Tensor*> outputs)
     {
         if (IsEnabled()) {
