@@ -209,10 +209,6 @@ class FAIKernel950 {
         gO.SetGlobalBuffer((__gm__ ElementO*)params.o);
         AscendC::GlobalTensor<float> gLse;
         gLse.SetGlobalBuffer((__gm__ float*)params.lse);
-        AscendC::GlobalTensor<float> gPartialLse;
-        gPartialLse.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialLseOffset));
-        AscendC::GlobalTensor<float> gPartialO;
-        gPartialO.SetGlobalBuffer((__gm__ float*)(params.workSpace + faiTilingData->fdPartialOOffset));
         AscendC::GlobalTensor<ElementMask> gMask;
         gMask.SetGlobalBuffer((__gm__ ElementMask*)params.mask);
         //tiling data
@@ -287,7 +283,21 @@ class FAIKernel950 {
 #endif
 
 #ifdef __DAV_VEC__
-        coreIdx = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
+        AscendC::GlobalTensor<float> gPartialLse;
+        AscendC::GlobalTensor<float> gPartialO;
+        // Rescale takes the tensor handles by value even when partial output is disabled.
+        __gm__ float* partialLse = nullptr;
+        __gm__ float* partialO = nullptr;
+        if constexpr (AllowFD) {
+            if (flashDecodeFlag_ != 0U) {
+                partialLse = reinterpret_cast<__gm__ float*>(params.workSpace + faiTilingData->fdPartialLseOffset);
+                partialO = reinterpret_cast<__gm__ float*>(params.workSpace + faiTilingData->fdPartialOOffset);
+            }
+        }
+        gPartialLse.SetGlobalBuffer(partialLse, 0U);
+        gPartialO.SetGlobalBuffer(partialO, 0U);
+        const uint32_t subBlockNum = AscendC::GetSubBlockNum();
+        coreIdx = subBlockNum == 2U ? coreIdx >> 1U : coreIdx / subBlockNum;
         EpilogueOnlineSoftmax epilogueOnlineSoftmax(resource, ubPlan, scaleValue_, softcapValue_);
         EpilogueRescaleO epilogueRescaleO(resource, ubPlan);
         // Plan-based buffers only for plans that carry a dedicated LSE scratch
@@ -357,6 +367,7 @@ class FAIKernel950 {
         // positional causal/SWA mask and four-piece PV delivery. Every branch
         // below keys on the tiling fields, which Host and AICPU write jointly.
         const bool d512 = AllowD512 && fa950_plan::IsD512(embed_, embedV_) && qBaseTile_ == Q_M_TILE_MAX;
+        int64_t qTokStart = 0;
         int64_t qBOffset = 0;
         int64_t kBOffset = 0;
         int64_t vBOffset = 0;
@@ -387,8 +398,7 @@ class FAIKernel950 {
         int64_t qSeqlen = 0;
         int64_t kvSeqlen = 0;
         // Fast O(1) wave-0 batch jump using Host/AICPU precomputed per-core start state.
-        // Check padding1 (in cache line 0 alongside totalTaskNum) to avoid an extra cold GM miss.
-        const bool useCoreStart = (flashDecodeFlag_ == 0U) && (faiTilingData->padding1 != 0U) &&
+        const bool useCoreStart = (flashDecodeFlag_ == 0U) && (faiTilingData->coreStartValid != 0U) &&
                                   (coreIdx < MAX_CORE_START_NUM) && (taskBegin < taskEnd);
         if (useCoreStart) {
             const __gm__ CoreStartInfo& cs = faiTilingData->coreStarts[coreIdx];
@@ -402,7 +412,7 @@ class FAIKernel950 {
                     oBOffset =
                         static_cast<int64_t>(curBatch) * static_cast<int64_t>(faiTilingData->maxQSeqlen) * strideO;
                 } else {
-                    const int64_t qTokStart = static_cast<int64_t>(cs.qTokenOffset);
+                    qTokStart = static_cast<int64_t>(cs.qTokenOffset);
                     qBOffset = qTokStart * strideQ;
                     oBOffset = qTokStart * strideO;
                 }
@@ -458,12 +468,11 @@ class FAIKernel950 {
                     oBOffset =
                         static_cast<int64_t>(curBatch) * static_cast<int64_t>(faiTilingData->maxQSeqlen) * strideO;
                 } else if constexpr (qFormat == Format::TND) {
-                    const int64_t qTokStart = static_cast<int64_t>(gActualQseqlen.GetValue(curBatch));
+                    qTokStart = static_cast<int64_t>(gActualQseqlen.GetValue(curBatch));
                     qBOffset = qTokStart * strideQ;
                     oBOffset = qTokStart * strideO;
                 } else {
-                    const int64_t qTokStart =
-                        static_cast<int64_t>(curBatch) * static_cast<int64_t>(faiTilingData->maxQSeqlen);
+                    qTokStart = static_cast<int64_t>(curBatch) * static_cast<int64_t>(faiTilingData->maxQSeqlen);
                     qBOffset = qTokStart * strideQ;
                     oBOffset = qTokStart * strideO;
                 }
@@ -564,19 +573,20 @@ class FAIKernel950 {
 #endif
 #ifdef __DAV_VEC__
             gmOffsetO = oBOffset + qSOffset * strideO + qNStartIdx * oHeadStride;
-            uint32_t lseHeadStride = static_cast<uint32_t>(faiTilingData->maxQSeqlen);
-            uint64_t lseOffset = static_cast<uint64_t>(qBOffset / strideQ) * qHeads_ +
-                                 static_cast<uint64_t>(qNStartIdx) * lseHeadStride + qSOffset;
-            if constexpr (qFormat == Format::BNSD) {
-                // LSE is packed as (B, H, maxQSeqlen); the batch index cannot be
-                // recovered from qBOffset/strideQ in BNSD, so use curBatch.
-                lseHeadStride = static_cast<uint32_t>(faiTilingData->maxQSeqlen);
-                lseOffset = static_cast<uint64_t>(curBatch) * qHeads_ * lseHeadStride +
-                            static_cast<uint64_t>(qNStartIdx) * lseHeadStride + qSOffset;
-            } else if constexpr (qFormat == Format::TND) {
-                lseHeadStride = static_cast<uint32_t>(params.storage.totalQTokens);
-                lseOffset = static_cast<uint64_t>(qNStartIdx) * lseHeadStride +
-                            static_cast<uint64_t>(qBOffset / strideQ + qSOffset);
+            uint32_t lseHeadStride = 0U;
+            uint64_t lseOffset = 0U;
+            if constexpr (LseMode || AllowFD) {
+                if constexpr (qFormat == Format::TND) {
+                    lseHeadStride = static_cast<uint32_t>(params.storage.totalQTokens);
+                    lseOffset = static_cast<uint64_t>(qNStartIdx) * lseHeadStride +
+                                static_cast<uint64_t>(qTokStart + qSOffset);
+                } else {
+                    lseHeadStride = static_cast<uint32_t>(faiTilingData->maxQSeqlen);
+                    const uint64_t batchTokenStart = qFormat == Format::BNSD
+                                                        ? static_cast<uint64_t>(curBatch) * lseHeadStride
+                                                        : static_cast<uint64_t>(qTokStart);
+                    lseOffset = batchTokenStart * qHeads_ + static_cast<uint64_t>(qNStartIdx) * lseHeadStride + qSOffset;
+                }
             }
 #endif
             int64_t kvSOffset = 0;
