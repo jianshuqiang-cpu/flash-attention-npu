@@ -3,6 +3,7 @@
 #ifndef TILINGDATA_H
 #define TILINGDATA_H
 
+#include <cstddef>
 #include <cstdint>
 
 enum class FwdLayout : uint32_t {
@@ -87,6 +88,16 @@ struct CoreStartInfo {
     uint32_t kvSeqlen;
 };
 
+constexpr uint32_t FIRST_BATCH_SHAPE_VALID = 1U;
+constexpr uint32_t FIRST_BATCH_SHAPE_FIXED_LAYOUT = 2U;
+
+struct FirstBatchShape {
+    uint32_t qSeqlen;
+    uint32_t fullBlocks;
+    uint32_t tailHeadTile;
+    uint32_t tailHeadTasks;
+};
+
 struct FAInferTilingData {
     // --- Hot zone (offset 0..~168 B): startup scalars read by every core ---
     uint32_t numHeads;
@@ -102,7 +113,8 @@ struct FAInferTilingData {
     uint32_t totalTaskNum;
     uint32_t qBaseTile;
     uint32_t kvBaseTile;
-    uint32_t actSeqAval;
+    // The old actSeqAval field was zero. Zero still selects on-device geometry.
+    uint32_t firstBatchShapeFlags = 0U;
 
     uint32_t qkL1TileM;
     uint32_t qkL1TileN;
@@ -133,8 +145,7 @@ struct FAInferTilingData {
     uint32_t innerPrec;
     int64_t windowSizeLeft = 0;
     int64_t windowSizeRight = 0;
-    int64_t qSeqlenAligned;
-    int64_t kvSeqlenAligned;
+    FirstBatchShape firstBatchShape{}; // Reuses the legacy aligned-length fields.
 
     // --- Warm zone (adjacent to hot scalars): per-core O(1) wave-0 start state ---
     CoreStartInfo coreStarts[MAX_CORE_START_NUM];
@@ -430,22 +441,6 @@ struct FAInferTilingData {
         flashDecodeFlag = value;
     }
 
-    int64_t get_qSeqlenAligned() const
-    {
-        return qSeqlenAligned;
-    }
-    void set_qSeqlenAligned(int64_t value)
-    {
-        qSeqlenAligned = value;
-    }
-    int64_t get_kvSeqlenAligned() const
-    {
-        return kvSeqlenAligned;
-    }
-    void set_kvSeqlenAligned(int64_t value)
-    {
-        kvSeqlenAligned = value;
-    }
     uint32_t get_innerPrec() const
     {
         return innerPrec;
@@ -453,14 +448,6 @@ struct FAInferTilingData {
     void set_innerPrec(uint32_t value)
     {
         innerPrec = value;
-    }
-    uint32_t get_actSeqAval() const
-    {
-        return actSeqAval;
-    }
-    void set_actSeqAval(uint32_t value)
-    {
-        actSeqAval = value;
     }
     uint32_t get_qBaseTile() const
     {
@@ -575,5 +562,17 @@ struct FAInferTilingData {
         pL1BufNum = value;
     }
 };
+
+// The scheduler_metadata buffer is also consumed by later launches from cached
+// tensors. Keep the old byte count and all scheduling field offsets.
+static_assert(sizeof(FirstBatchShape) == 16);
+static_assert(sizeof(FAInferTilingData) == 6760 && alignof(FAInferTilingData) == 8);
+static_assert(offsetof(FAInferTilingData, firstBatchShapeFlags) == 44);
+static_assert(offsetof(FAInferTilingData, firstBatchShape) == 152);
+static_assert(offsetof(FAInferTilingData, coreStartValid) == 112);
+static_assert(offsetof(FAInferTilingData, coreStarts) == 168);
+static_assert(offsetof(FAInferTilingData, fdPartialLseOffset) == 1848);
+static_assert(offsetof(FAInferTilingData, fdPartialOOffset) == 1856);
+static_assert(offsetof(FAInferTilingData, fdCombineCoreSchedules) == 3536);
 
 #endif

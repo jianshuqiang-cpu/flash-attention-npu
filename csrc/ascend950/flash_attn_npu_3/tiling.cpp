@@ -198,7 +198,6 @@ void FAInferTiling::FillBasicTilingData(FAInferTilingData& faTilingData)
     auto pL1BufNum_ = 3;
 
     faTilingData.set_innerPrec(0);
-    faTilingData.set_actSeqAval(0);
     faTilingData.set_qBaseTile(qBaseTile_);
     faTilingData.set_kvBaseTile(kvBaseTile_);
     faTilingData.set_qkL1TileM(qkL1TileM_);
@@ -567,7 +566,11 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
     const uint32_t maxTrackedCores = (blockNum_ < MAX_CORE_START_NUM) ? blockNum_ : MAX_CORE_START_NUM;
     faTilingData.fusedCrossGroup = 0U;
     faTilingData.coreStartValid = 0U;
+    faTilingData.firstBatchShapeFlags = 0U;
     faTilingData.padding1 = 0U;
+    const bool fixedLayout = faInfo_.layout != FwdLayout::TND;
+    const bool quantized = faInfo_.dataType == DataType::FP8;
+    const bool allowCrossGroup = faInfo_.maskType != MaskType::NO_MASK;
     uint32_t groupSize = faInfo_.numHeads / faInfo_.kvHeads;
     for (int32_t batchIdx = 0; batchIdx < faInfo_.batch; batchIdx++) {
         uint32_t qSeqlen = *(faInfo_.qSeqlenList + batchIdx);
@@ -582,14 +585,23 @@ void FAInferTiling::FillSplitCoreTilingData(FAInferTilingData& faTilingData)
                 kvSeqlen = *(faInfo_.kvSeqlenList + batchIdx + 1) - prevKvSeqlenSum;
             }
         }
-        const auto shape =
-            fa950_task::MakeShape(qSeqlen, faInfo_.numHeads, faInfo_.kvHeads, qBaseTile_, faInfo_.batch, blockNum_,
-                                  faInfo_.layout != FwdLayout::TND, faInfo_.dataType == DataType::FP8,
-                                  faInfo_.maskType != MaskType::NO_MASK, faInfo_.maxKvSeqlen <= BASE_KV_SIZE);
+        const auto shape = fa950_task::MakeShape(qSeqlen, faInfo_.numHeads, faInfo_.kvHeads, qBaseTile_,
+                                                 faInfo_.batch, blockNum_, fixedLayout, quantized, allowCrossGroup,
+                                                 faInfo_.maxKvSeqlen <= BASE_KV_SIZE);
         const uint32_t curTaskNum = shape.totalTasks;
         faTilingData.fusedCrossGroup |= shape.tailRows && shape.tailHeadTile > groupSize;
         if (batchIdx == 0) {
             faTilingData.set_firstBatchTaskNum(curTaskNum);
+            if (!quantized) {
+                // The non-fused device program can use a different tail from the scheduler.
+                const auto seed = allowCrossGroup
+                                      ? fa950_task::MakeShape(qSeqlen, faInfo_.numHeads, faInfo_.kvHeads, qBaseTile_,
+                                                              faInfo_.batch, blockNum_, fixedLayout, false, false)
+                                      : shape;
+                faTilingData.firstBatchShape = {qSeqlen, seed.fullBlocks, seed.tailHeadTile, seed.tailHeadTasks};
+                faTilingData.firstBatchShapeFlags =
+                    FIRST_BATCH_SHAPE_VALID | (fixedLayout ? FIRST_BATCH_SHAPE_FIXED_LAYOUT : 0U);
+            }
         }
         const uint32_t preTasks = totalTaskNum;
         totalTaskNum += curTaskNum;

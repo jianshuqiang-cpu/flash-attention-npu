@@ -89,7 +89,7 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         (metaArgs->embeddingSizeV + 15U) / 16U * 16U;
 
     tilingData->innerPrec = 0;
-    tilingData->actSeqAval = 0;
+    tilingData->firstBatchShapeFlags = 0U;
     tilingData->qBaseTile = qBaseTile;
     tilingData->kvBaseTile = metaArgs->quantMode == 1 ? 256U : BASE_KV_SIZE;
     tilingData->quantMode = metaArgs->quantMode;
@@ -105,8 +105,6 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
     tilingData->kL1BufNum = 2;
     tilingData->vL1BufNum = 2;
     tilingData->pL1BufNum = 3;
-    tilingData->qSeqlenAligned = 0;
-    tilingData->kvSeqlenAligned = 0;
 
     // D512 packs one Q/K/V slot each with the full 512 dims; keep the fields
     // identical to Host tiling and the device-side address plan.
@@ -166,14 +164,24 @@ __global__ __aicpu__ uint32_t ComputeFAMetadata(void *args)
         // The Q layout is fixed only when the caller supplied no per-batch Q
         // lengths; that is the same condition the pre-prefix API called
         // isVarlen == 0 (see flash_api.cpp: seqlensQAddr == 0).
-        const auto shape = fa950_task::MakeShape(qSeqlen, metaArgs->numHeads, metaArgs->numHeadsK,
-            qBaseTile, metaArgs->batch, metaArgs->blockDim, seqlensQ == nullptr,
-            metaArgs->quantMode != 0U, metaArgs->maskType != 0U,
-            tinyKvFusion);
+        const bool fixedLayout = seqlensQ == nullptr;
+        const bool quantized = metaArgs->quantMode != 0U;
+        const bool allowCrossGroup = metaArgs->maskType != 0U;
+        const auto shape = fa950_task::MakeShape(qSeqlen, metaArgs->numHeads, metaArgs->numHeadsK, qBaseTile,
+            metaArgs->batch, metaArgs->blockDim, fixedLayout, quantized, allowCrossGroup, tinyKvFusion);
         const uint32_t curTaskNum = shape.totalTasks;
         tilingData->fusedCrossGroup |= shape.tailRows && shape.tailHeadTile > groupSize;
         if (batchIdx == 0) {
             firstBatchTaskNum = curTaskNum;
+            if (!quantized) {
+                const auto seed = allowCrossGroup
+                    ? fa950_task::MakeShape(qSeqlen, metaArgs->numHeads, metaArgs->numHeadsK, qBaseTile,
+                        metaArgs->batch, metaArgs->blockDim, fixedLayout, false, false)
+                    : shape;
+                tilingData->firstBatchShape = {qSeqlen, seed.fullBlocks, seed.tailHeadTile, seed.tailHeadTasks};
+                tilingData->firstBatchShapeFlags =
+                    FIRST_BATCH_SHAPE_VALID | (fixedLayout ? FIRST_BATCH_SHAPE_FIXED_LAYOUT : 0U);
+            }
         }
         const uint32_t preTasks = totalTaskNum;
         totalTaskNum += curTaskNum;

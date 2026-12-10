@@ -470,9 +470,13 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         if (firstSegment && waitSoftmaxReady)
             WaitCrossCoreSync<4, PIPE_MTE1>(softmaxReadyFlag);
         // P full base tile already on L1
-        uint32_t mL0LoopNum = CeilDiv(rowNum, L0_TILE_M);
+        constexpr bool singleTileMK =
+            !FULL_QUANT_FP8 && (std::is_same_v<ElementA, half> || std::is_same_v<ElementA, bfloat16_t>);
+        static_assert(!singleTileMK || (L0_TILE_M >= Q_M_TILE_MAX && L0_TILE_K >= 128U));
+        const uint32_t mL0LoopNum = singleTileMK ? 1U : CeilDiv(rowNum, L0_TILE_M);
         uint32_t nL0LoopNum = CeilDiv(embed, L0_TILE_N);
-        uint32_t kL0LoopNum = CeilDiv(curBaseTileSize, L0_TILE_K);
+        const uint32_t kL0LoopNum =
+            singleTileMK && curBaseTileSize <= L0_TILE_K ? 1U : CeilDiv(curBaseTileSize, L0_TILE_K);
         // while splitting the base tile OTmp to 2 AIVs,
         // the order of the elements in each column is expected to be preserved,
         // which means a column in l0C cannot be chunked and processed by dualMode FixPipe seperately.

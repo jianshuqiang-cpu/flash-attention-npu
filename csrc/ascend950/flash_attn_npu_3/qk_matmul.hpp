@@ -366,8 +366,10 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         auto l1ATensorTla = tla::MakeTensor(l1ACur, l1ALayoutTla, Arch::PositionL1{});
 
         // P full base tile already on L1
-        uint32_t mL0LoopNum = CeilDiv(rowNum, L0_TILE_M);
-        uint32_t nL0LoopNum = CeilDiv(curBaseTileSize, L0_TILE_N);
+        constexpr bool singleTileMN = std::is_same_v<ElementA, half> || std::is_same_v<ElementA, bfloat16_t>;
+        static_assert(!singleTileMN || (L0_TILE_M >= Q_M_TILE_MAX && L0_TILE_N >= 128U));
+        const uint32_t mL0LoopNum = singleTileMN ? 1U : CeilDiv(rowNum, L0_TILE_M);
+        const uint32_t nL0LoopNum = singleTileMN ? 1U : CeilDiv(curBaseTileSize, L0_TILE_N);
         uint32_t kL0LoopNum = CeilDiv(embed, L0_TILE_K);
 
         // while splitting the base tile S to 2 AIVs,
