@@ -301,7 +301,8 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                                       uint32_t kvNumTokens, uint32_t kvSBaseTile, uint32_t isShrink,
                                       uint32_t globalWindowSize, uint32_t localWindowSize, uint32_t qSBlockSize,
                                       uint32_t qNBlockSize, Arch::CrossCoreFlag qkReadyFlag,
-                                      uint64_t prefixSumL0AStages, uint64_t prefixSumL0BStages)
+                                      uint64_t prefixSumL0AStages, uint64_t prefixSumL0BStages,
+                                      int32_t physicalPage = -1, uint32_t pageOffset = 0U)
     {
         using CopyL0CToDst = typename TileCopy_::template CopyL0CToDst<TensorC>;
         CopyL0CToDst copyL0CToDst;
@@ -314,7 +315,9 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         uint32_t embedPhysical = RoundUp(embed, C0_ELEMS);
         uint32_t curBaseTileSize = actualOriShape[1];
 
-        uint32_t l1BBufId = kvSTileRelIdx % l1BBufNum;
+        const uint32_t l1BMask = l1BBufNum - 1U;
+        const uint32_t l1BBufId = !FULL_QUANT_FP8 && (l1BBufNum & l1BMask) == 0U ? kvSTileRelIdx & l1BMask
+                                                                              : kvSTileRelIdx % l1BBufNum;
         uint32_t l1BEventId = l1BBufId + 1;
 
         auto l1ALayoutTla = tla::MakeLayout<ElementB, LayoutTagL1B>(embedPhysical, rowNum);
@@ -368,9 +371,12 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                             l1RowOffset += copyRows;
                         }
                     } else {
-                        uint32_t blockTableIdx = kvL0Start / blockSize;
-                        uint32_t blockOffset = kvL0Start % blockSize;
-                        auto blockIdx = gBlockTable.GetValue(blockTableIdx);
+                        int32_t blockIdx = physicalPage;
+                        uint32_t blockOffset = pageOffset;
+                        if (blockIdx < 0 || nL0Itr != 0U) {
+                            blockIdx = gBlockTable.GetValue(kvL0Start / blockSize);
+                            blockOffset = kvL0Start % blockSize;
+                        }
                         auto gPageTensor =
                             tla::MakeTensor(gBTensor.data()[static_cast<uint64_t>(blockIdx) * pageStride],
                                             gBTensor.layout(), Arch::PositionGM{});

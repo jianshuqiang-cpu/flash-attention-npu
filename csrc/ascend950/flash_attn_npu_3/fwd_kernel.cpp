@@ -122,18 +122,23 @@ class FAIKernel950 {
 #endif
     };
 
-    // Lightweight per-tile descriptor (12 bytes per slot); pipelineTileSeq is
-    // identical to pvIssued when consumed in FIFO order.
+    // One descriptor per issued KV tile, consumed later in FIFO order.
     struct PvTileDesc {
         uint32_t kvSTileSizeAct;
 #ifdef __DAV_CUBE__
         uint32_t kvSTileIdx;
-#endif
-#ifdef __DAV_VEC__
+        int32_t physicalPage;
+        uint16_t pageOffset;
+        uint16_t taskSlot;
+#else
         uint32_t relIdx;
-#endif
         uint32_t taskSlot;
+#endif
     };
+#ifdef __DAV_CUBE__
+    static_assert(sizeof(PvTileDesc) == 16);
+    static_assert(PV_DESC_SLOTS <= UINT16_MAX);
+#endif
 
     // *Used* lengths from seqused when provided; cu stays the region layout.
     __aicore__ inline int64_t GetQSeqLen(uint32_t bIdx, uint32_t maxQSeqlen, AscendC::GlobalTensor<int32_t>& gQSeq,
@@ -280,6 +285,16 @@ class FAIKernel950 {
         BlockMmadPV blockMmadPV(resource, pvL1AddrStart_, pvL1TileHelper);
         blockMmadQK.SetPageStride(params.storage.keyPageStride);
         blockMmadPV.SetPageStride(params.storage.valuePageStride);
+        constexpr bool standardPaged =
+            kvcacheType == CacheMode::pagedCache && kvcacheShape == PageShape::BnBsND &&
+            cacheLayout == CacheLayout::nd && !BlockMmadPV::FULL_QUANT_FP8;
+        const uint32_t pageMask = blockSize_ - 1U;
+        // The masked QK copy uses a 128-token base tile to index the page table.
+        const bool sharePage = standardPaged && blockSize_ != 0U && (blockSize_ & pageMask) == 0U &&
+                               blockSize_ <= (1U << 16U) && kvBaseTile_ != 0U &&
+                               kvBaseTile_ <= BlockMmadQK::L0_TILE_N && kvBaseTile_ <= blockSize_ &&
+                               (IsDN || kvBaseTile_ == 128U) && blockSize_ % kvBaseTile_ == 0U;
+        const uint32_t pageShift = sharePage ? 63U - AscendC::CountLeadingZero(blockSize_) : 0U;
 #endif
 
 #ifdef __DAV_VEC__
@@ -442,6 +457,13 @@ class FAIKernel950 {
         uint32_t tileIssued = 0U;
         uint32_t pvIssued = 0U;
         uint32_t taskSeq = 0U;
+#ifdef __DAV_CUBE__
+        uint32_t pvPBufId = 0U;
+#endif
+#ifdef __DAV_VEC__
+        uint32_t tilePBufId = 0U;
+        uint32_t pvTileMod = 0U;
+#endif
         PvTaskDesc pvTasks[PV_DESC_SLOTS];
         PvTileDesc pvTiles[PV_DESC_SLOTS];
         // L0 A/B stage counters in exact issue order
@@ -739,6 +761,17 @@ class FAIKernel950 {
                 // so subsequent tasks or ReleaseSyncFlags never stall.
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
             }
+            if constexpr (standardPaged) {
+                if (sharePage && kvSLoopCount != 0U) {
+                    const uint32_t firstPage = (kvSplitStart * kvBaseTile_) >> pageShift;
+                    const __gm__ int32_t* firstEntry =
+                        reinterpret_cast<const __gm__ int32_t*>(params.blockTables) + blockBOffset + firstPage;
+                    const uintptr_t line = reinterpret_cast<uintptr_t>(firstEntry) & ~uintptr_t{63U};
+                    AscendC::GlobalTensor<uint64_t> pageTableLine;
+                    pageTableLine.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(line));
+                    AscendC::DataCachePreload(pageTableLine, int16_t{0});
+                }
+            }
             uint32_t kShapeCol = strideK;
             uint32_t vShapeCol = strideV;
             uint32_t kShapeRow = 0;
@@ -811,7 +844,7 @@ class FAIKernel950 {
                         kvSTileSizeAct = kvBaseTile_;
                     }
                     GemmCoord actualBlockShapeQK{rowNum, kvSTileSizeAct, embed_};
-                    uint32_t ubSBufId = pipelineTileSeq % UB_S_OTMP_BUF_STAGES;
+                    uint32_t ubSBufId = pipelineTileSeq & (UB_S_OTMP_BUF_STAGES - 1U);
                     int64_t stride = 64;
                     uint32_t qkReadyFlagId = ubSBufId;
                     Arch::CrossCoreFlag qkReadyFlag(qkReadyFlagId);
@@ -820,6 +853,17 @@ class FAIKernel950 {
                     pvTile.kvSTileSizeAct = kvSTileSizeAct;
 #ifdef __DAV_CUBE__
                     pvTile.kvSTileIdx = kvSTileIdx;
+                    int32_t physicalPage = -1;
+                    uint32_t pageOffset = 0U;
+                    if constexpr (standardPaged) {
+                        if (sharePage) {
+                            const uint32_t tokenOffset = kvSTileIdx * kvBaseTile_;
+                            physicalPage = gBlockTable.GetValue(blockBOffset + (tokenOffset >> pageShift));
+                            pageOffset = tokenOffset & pageMask;
+                        }
+                    }
+                    pvTile.physicalPage = physicalPage;
+                    pvTile.pageOffset = static_cast<uint16_t>(pageOffset);
 #endif
 #ifdef __DAV_VEC__
                     pvTile.relIdx = kvSTileRelIdx;
@@ -839,7 +883,7 @@ class FAIKernel950 {
                         blockMmadQK(gmKTensorTlaDN, ubSTensorTlaDN, gBlockTable[blockBOffset], actualBlockShapeQK,
                                     blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens, kvBaseTile_, 0,
                                     0, 0, qSBlockSize, qNBlockSize, qkReadyFlag, prefixSumL0AStages,
-                                    prefixSumL0BStages);
+                                    prefixSumL0BStages, physicalPage, pageOffset);
                     } else {
                         for (uint32_t seg = 0U; seg < segmentCount; ++seg) {
                             GemmCoord segmentShape{segmentRows, kvSTileSizeAct, embed_};
@@ -847,7 +891,7 @@ class FAIKernel950 {
                                 blockMmadQK(gmKTensorTla, ubSTensorTla, gBlockTable[blockBOffset], segmentShape,
                                             blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens,
                                             kvBaseTile_, 0, 0, 0, qSBlockSize, qNBlockSize, qkReadyFlag,
-                                            prefixSumL0AStages, prefixSumL0BStages);
+                                            prefixSumL0AStages, prefixSumL0BStages, physicalPage, pageOffset);
                             } else {
                                 auto gmSegmentK = tla::MakeTensor(gK[gmOffsetK + seg * kHeadStrideL1], gmKLayoutTla,
                                                                   Arch::PositionGM{});
@@ -855,7 +899,7 @@ class FAIKernel950 {
                                             blockSize_, kvSTileIdx, pipelineTileSeq, 0, kvHeads_, kvNumTokens,
                                             kvBaseTile_, 0, 0, 0, qSBlockSize, segmentHeads, qkReadyFlag,
                                             prefixSumL0AStages + seg * qkL0ATotalStages_,
-                                            prefixSumL0BStages + seg * qkL0BTotalStages_,
+                                            prefixSumL0BStages + seg * qkL0BTotalStages_, physicalPage, pageOffset,
                                             seg * RoundUp(segmentRows, 16U) * RoundUp(embed_, 16U), seg * segmentRows,
                                             rowNum, seg == 0U, seg + 1U == segmentCount);
                             }
@@ -867,10 +911,10 @@ class FAIKernel950 {
                     l0AStagesIssued += qkL0ATotalStages_ * segmentCount;
                     l0BStagesIssued += qkL0BTotalStages_ * segmentCount;
 #endif
-                    uint32_t l1PBufId = pipelineTileSeq % pL1BufNum_;
+#ifdef __DAV_VEC__
+                    const uint32_t l1PBufId = tilePBufId;
                     uint32_t softmaxReadyFlagId = l1PBufId + UB_S_OTMP_BUF_STAGES;
                     Arch::CrossCoreFlag softmaxReadyFlag(softmaxReadyFlagId);
-#ifdef __DAV_VEC__
                     auto l1PCur =
                         resource.l1Buf.template GetBufferByByte<ElementP>(pvL1AddrStart_ + pvL1StrideBytes * l1PBufId);
                     auto l1PLayoutTla = tla::MakeLayout<ElementP, Catlass::layout::zN>(rowNum, kvSTileSizeAct);
@@ -973,6 +1017,7 @@ class FAIKernel950 {
                                                   l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
                         }
                     }
+                    tilePBufId = tilePBufId + 1U == pL1BufNum_ ? 0U : tilePBufId + 1U;
 #endif
                     ++tileIssued;
                 }
@@ -982,10 +1027,10 @@ class FAIKernel950 {
                     const PvTaskDesc& pvTask = pvTasks[pvTile.taskSlot];
                     const uint32_t pipelineTileSeqNow = pvIssued;
                     GemmCoord actualBlockShapePV{pvTask.rowNum, embedV_, pvTile.kvSTileSizeAct};
-                    uint32_t ubOTmpBufId = pipelineTileSeqNow % otmpStages_;
+                    uint32_t ubOTmpBufId = otmpStages_ == 2U ? pipelineTileSeqNow & 1U : 0U;
                     uint32_t pvReadyFlagId = ubOTmpBufId + UB_S_OTMP_BUF_STAGES + pL1BufNum_;
 #ifdef __DAV_CUBE__
-                    uint32_t l1PBufId = pipelineTileSeqNow % pL1BufNum_;
+                    const uint32_t l1PBufId = pvPBufId;
                     // D512 LO holds one 128-column piece; use the delayed tile's rows.
                     auto ubOTmpCur =
                         resource.ubBuf.template GetBufferByByte<ElementOTmp>(ubPlan.lo + ubPlan.loBytes * ubOTmpBufId);
@@ -1001,14 +1046,16 @@ class FAIKernel950 {
                         blockMmadPV(gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset],
                                     actualBlockShapePV, blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_,
                                     pvTask.kvNumTokens, kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag,
-                                    l0AStagesIssued, l0BStagesIssued, d512);
+                                    l0AStagesIssued, l0BStagesIssued, l1PBufId, pvTile.physicalPage, pvTile.pageOffset,
+                                    d512);
                         l0AStagesIssued += pvL0ATotalStages_;
                         l0BStagesIssued += pvL0BTotalStages_;
                     } else if (pvTask.segmentCount == 1U) {
                         blockMmadPV(gmVTensorTlaNow, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset],
                                     actualBlockShapePV, blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_,
                                     pvTask.kvNumTokens, kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag,
-                                    l0AStagesIssued, l0BStagesIssued, d512);
+                                    l0AStagesIssued, l0BStagesIssued, l1PBufId, pvTile.physicalPage, pvTile.pageOffset,
+                                    d512);
                         l0AStagesIssued += pvL0ATotalStages_;
                         l0BStagesIssued += pvL0BTotalStages_;
                     } else if (d512) {
@@ -1025,7 +1072,7 @@ class FAIKernel950 {
                                     gmSegmentV, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset], segmentShape,
                                     blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_, pvTask.kvNumTokens,
                                     kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag, l0AStagesIssued,
-                                    l0BStagesIssued, true,
+                                    l0BStagesIssued, l1PBufId, pvTile.physicalPage, pvTile.pageOffset, true,
                                     seg * RoundUp(pvTask.segmentRows, 16U) * RoundUp(pvTile.kvSTileSizeAct, 16U),
                                     seg * pvTask.segmentRows, pvTask.rowNum, seg == 0U, seg + 1U == pvTask.segmentCount,
                                     seg, pvTask.segmentCount, piece == 0U, piece == 3U);
@@ -1043,7 +1090,8 @@ class FAIKernel950 {
                             blockMmadPV(gmSegmentV, ubOTmpTensorTla, gBlockTable[pvTask.blockBOffset], segmentShape,
                                         blockSize_, pvTile.kvSTileIdx, pipelineTileSeqNow, 0, kvHeads_,
                                         pvTask.kvNumTokens, kvBaseTile_, 0, 0, 0, softmaxReadyFlag, pvReadyFlag,
-                                        l0AStagesIssued, l0BStagesIssued, false,
+                                        l0AStagesIssued, l0BStagesIssued, l1PBufId, pvTile.physicalPage,
+                                        pvTile.pageOffset, false,
                                         seg * RoundUp(pvTask.segmentRows, 16U) * RoundUp(pvTile.kvSTileSizeAct, 16U),
                                         seg * pvTask.segmentRows, pvTask.rowNum, seg == 0U,
                                         seg + 1U == pvTask.segmentCount, seg, pvTask.segmentCount);
@@ -1051,11 +1099,12 @@ class FAIKernel950 {
                             l0BStagesIssued += pvL0BTotalStages_;
                         }
                     }
+                    pvPBufId = pvPBufId + 1U == pL1BufNum_ ? 0U : pvPBufId + 1U;
 #endif
 #ifdef __DAV_VEC__
                     const uint32_t kvSTileRelIdxNow = pvTile.relIdx;
                     Arch::CrossCoreFlag pvReadyFlag(pvReadyFlagId);
-                    uint32_t curTileMod = pipelineTileSeqNow % (PRE_LAUNCH + 1);
+                    const uint32_t curTileMod = pvTileMod;
                     // Read the statistics slot of the task that owns this tile.
                     epilogueRescaleO.SetStatsSlot(pvTask.statsSlot);
                     uint32_t fmRowsPerHead = pvTask.fullyMaskedRowsPerHead;
@@ -1081,6 +1130,7 @@ class FAIKernel950 {
                         pvTask.oHeadStride, swaDelStartRow, swaDelEndRow, swaQSeqlen, swaQSTileStart, gPartialO,
                         gPartialLse, AllowFD && pvTask.writePartial && !IsDN, pvTask.partialId, fdRowCapacity_,
                         fdLseSubStride_, 1.0f, d512);
+                    pvTileMod = pvTileMod + 1U == MAX_CROSS_CORE_BUF_STAGES ? 0U : pvTileMod + 1U;
 #endif
                     ++pvIssued;
                 }

@@ -279,7 +279,8 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                uint32_t kvSeqlenTriDown, uint32_t kvHeads, uint32_t kvNumTokens, uint32_t kvSBaseTile,
                uint32_t isShrink, uint32_t globalWindowSize, uint32_t localWindowSize,
                Arch::CrossCoreFlag softmaxReadyFlag, Arch::CrossCoreFlag pvReadyFlag, uint64_t prefixSumL0AStages,
-               uint64_t prefixSumL0BStages, bool d512PieceDelivery = false, uint32_t pL1Offset = 0U,
+               uint64_t prefixSumL0BStages, uint32_t pBufId = 0U, int32_t physicalPage = -1,
+               uint32_t pageOffset = 0U, bool d512PieceDelivery = false, uint32_t pL1Offset = 0U,
                uint32_t rowOffset = 0U, uint32_t totalRows = 0U, bool firstSegment = true, bool lastSegment = true,
                uint32_t segIdx = 0U, uint32_t segTotal = 1U, bool waitSoftmaxReady = true, bool releaseSoftmax = true)
     {
@@ -297,9 +298,12 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         // Segments of one KV tile must cycle through the V buffers, otherwise
         // every segment's GM->L1 copy waits for the previous segment's L1->L0
         // consumption and the fused segments degrade to a serial chain.
-        uint32_t l1BBufId = (pipelineTileSeq * segTotal + segIdx) % l1BBufNum;
+        const uint32_t segmentSeq = pipelineTileSeq * segTotal + segIdx;
+        const uint32_t l1BMask = l1BBufNum - 1U;
+        const uint32_t l1BBufId =
+            !FULL_QUANT_FP8 && (l1BBufNum & l1BMask) == 0U ? segmentSeq & l1BMask : segmentSeq % l1BBufNum;
         uint32_t l1BEventId = l1BBufId + 3;
-        uint32_t l1ABufId = pipelineTileSeq % l1ABufNum;
+        const uint32_t l1ABufId = FULL_QUANT_FP8 ? pipelineTileSeq % l1ABufNum : pBufId;
 
         auto l1BLayoutTla = tla::MakeLayout<ElementB, LayoutTagL1B>(curBaseTileSize, embedPhysical);
         auto l1BCur = GetL1BTensor(l1BBufId);
@@ -334,9 +338,12 @@ struct BlockMmadTla<MmadFlashAttentionPV<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
             }
         } else if constexpr (PAGED_CACHE_FLAG_) {
             if constexpr (!PA_BNNBSD_FLAG_) {
-                uint32_t blockTableIdx = kvTileStart / blockSize;
-                uint32_t blockOffset = kvTileStart % blockSize;
-                auto blockIdx = gBlockTable.GetValue(blockTableIdx);
+                int32_t blockIdx = physicalPage;
+                uint32_t blockOffset = pageOffset;
+                if (blockIdx < 0) {
+                    blockIdx = gBlockTable.GetValue(kvTileStart / blockSize);
+                    blockOffset = kvTileStart % blockSize;
+                }
                 auto gPageTensor = tla::MakeTensor(gBTensor.data()[static_cast<uint64_t>(blockIdx) * pageStride],
                                                    gBTensor.layout(), Arch::PositionGM{});
                 auto gBTensorTlaTile =

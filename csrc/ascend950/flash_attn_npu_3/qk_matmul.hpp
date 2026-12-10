@@ -335,7 +335,8 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
                uint32_t kvSeqlenTriDown, uint32_t kvHeads, uint32_t kvNumTokens, uint32_t kvSBaseTile,
                uint32_t isShrink, uint32_t globalWindowSize, uint32_t localWindowSize, uint32_t qSBlockSize,
                uint32_t qNBlockSize, Arch::CrossCoreFlag qkReadyFlag, uint64_t prefixSumL0AStages,
-               uint64_t prefixSumL0BStages, uint32_t qL1Offset = 0U, uint32_t rowOffset = 0U, uint32_t totalRows = 0U,
+               uint64_t prefixSumL0BStages, int32_t physicalPage = -1, uint32_t pageOffset = 0U,
+               uint32_t qL1Offset = 0U, uint32_t rowOffset = 0U, uint32_t totalRows = 0U,
                bool firstSegment = true, bool lastSegment = true, uint32_t segIdx = 0U, uint32_t segTotal = 1U)
     {
         using CopyL0CToDst = typename TileCopy_::template CopyL0CToDst<TensorC>;
@@ -352,7 +353,10 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
         // Segments of one KV tile must cycle through the K buffers, otherwise
         // every segment's GM->L1 copy waits for the previous segment's L1->L0
         // consumption and the fused segments degrade to a serial chain.
-        uint32_t l1BBufId = (pipelineTileSeq * segTotal + segIdx) % l1BBufNum;
+        const uint32_t segmentSeq = pipelineTileSeq * segTotal + segIdx;
+        const uint32_t l1BMask = l1BBufNum - 1U;
+        const uint32_t l1BBufId =
+            (l1BBufNum & l1BMask) == 0U ? segmentSeq & l1BMask : segmentSeq % l1BBufNum;
         uint32_t l1BEventId = l1BBufId + 1;
 
         // Must match loadQGM: the multi-ND copy stores adjacent Q heads
@@ -388,9 +392,13 @@ struct BlockMmadTla<MmadFlashAttentionQK<ArchTag_, PAGED_CACHE_FLAG_, NZ_LAYOUT_
             auto l1BTensorTlaTile = GetTile(l1BTensorTla, tla::MakeCoord(0, 0), tla::MakeShape(embed, l0TileNAct));
             if constexpr (PAGED_CACHE_FLAG_) {
                 if constexpr (!PA_BNNBSD_FLAG_) {
-                    uint32_t blockTableIdx = kvSTileIdx * 128 / blockSize;
-                    uint32_t blockOffset = kvSTileIdx * 128 % blockSize;
-                    auto blockIdx = gBlockTable.GetValue(blockTableIdx);
+                    int32_t blockIdx = physicalPage;
+                    uint32_t blockOffset = pageOffset;
+                    if (blockIdx < 0) {
+                        const uint32_t kvTileStart = kvSTileIdx * 128U;
+                        blockIdx = gBlockTable.GetValue(kvTileStart / blockSize);
+                        blockOffset = kvTileStart % blockSize;
+                    }
                     auto gPageTensor = tla::MakeTensor(gBTensor.data()[static_cast<uint64_t>(blockIdx) * pageStride],
                                                        gBTensor.layout(), Arch::PositionGM{});
                     auto gBTensorTlaTile =
