@@ -69,7 +69,6 @@ class FAIKernel950 {
     using ElementV = typename BlockMmadPV::ElementB;
     using ElementOTmp = typename BlockMmadPV::ElementC;
     using ElementO = typename BlockMmadQK::ElementA;
-    using ElementMask = typename EpilogueOnlineSoftmax::ElementMask;
 
     using LayoutQ = std::conditional_t<IsDN, layout::ColumnMajor, layout::RowMajor>;
     using LayoutK = std::conditional_t<IsDN, layout::RowMajor, layout::ColumnMajor>;
@@ -78,7 +77,6 @@ class FAIKernel950 {
     using LayoutV = layout::RowMajor;
     using LayoutO = layout::RowMajor;
     using LayoutOTmp = layout::RowMajor;
-    using LayoutMask = layout::RowMajor;
 
     uint32_t otmpStages_ = 2U;
     bool hasSeqUsedQ = false;
@@ -233,8 +231,6 @@ class FAIKernel950 {
         gO.SetGlobalBuffer((__gm__ ElementO*)params.o);
         AscendC::GlobalTensor<float> gLse;
         gLse.SetGlobalBuffer((__gm__ float*)params.lse);
-        AscendC::GlobalTensor<ElementMask> gMask;
-        gMask.SetGlobalBuffer((__gm__ ElementMask*)params.mask);
         //tiling data
 
         const uint32_t batchCount = faiTilingData->batch;
@@ -937,91 +933,58 @@ class FAIKernel950 {
                     // Task n's final lse rescale may still read the other slot.
                     epilogueOnlineSoftmax.SetStatsSlot(taskStatsSlot);
                     if constexpr (maskCategory == MaskCategory::MASK_CAUSAL) {
-                        if (d512) {
-                            // Positional causal mask: center of the tile's
-                            // first logical row, bottom-right aligned with the
-                            // effective Q/KV lengths.
-                            int32_t qTileCenterStart = static_cast<int32_t>(qSTileStart + kvSeqlen - qSeqlen);
-                            uint32_t kvSStartIdx = kvSTileIdx * kvBaseTile;
-                            uint32_t kvSEndIdx = kvSStartIdx + kvSTileSizeAct;
-                            bool doTriUMask = qTileCenterStart < static_cast<int32_t>(kvSEndIdx - 1);
-                            if (doTriUMask) {
-                                epilogueOnlineSoftmax.template operator()<false>(
-                                    l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
-                                    qkReadyFlag, softmaxReadyFlag, qTileCenterStart, kvSStartIdx, qSBlockSize,
-                                    qNBlockSize);
-                            } else {
-                                epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
-                                                      l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize,
-                                                      qNBlockSize);
-                            }
+                        // Bottom-right alignment gives the first Q row's last visible key.
+                        const int32_t qTileCenterStart = static_cast<int32_t>(qSTileStart + kvSeqlen - qSeqlen);
+                        const uint32_t kvSStartIdx = kvSTileIdx * kvBaseTile;
+                        const uint32_t kvSEndIdx = kvSStartIdx + kvSTileSizeAct;
+                        const bool doTriUMask = qTileCenterStart < static_cast<int32_t>(kvSEndIdx - 1U);
+                        if (!doTriUMask) {
+                            epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
+                                                  l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
+                        } else if (d512) {
+                            epilogueOnlineSoftmax.template RunPositionalD512<false>(
+                                l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId, qkReadyFlag,
+                                softmaxReadyFlag, qTileCenterStart, kvSStartIdx, qSBlockSize, qNBlockSize);
                         } else {
-                            auto gmMaskLayoutTla = tla::MakeLayout<ElementMask, LayoutMask>(2048, 2048);
-                            auto gmMaskTensorTla = tla::MakeTensor(gMask, gmMaskLayoutTla, Arch::PositionGM{});
-                            int64_t triUp = static_cast<int64_t>(noSkipKvS) - qSBlockSize;
-                            uint32_t triDown = noSkipKvS;
-                            uint32_t kvSStartIdx = kvSTileIdx * kvBaseTile;
-                            uint32_t kvSEndIdx = kvSStartIdx + kvSTileSizeAct;
-                            bool doTriUMask = triUp < static_cast<int64_t>(kvSEndIdx - 1);
-                            if (doTriUMask) {
-                                epilogueOnlineSoftmax(l1PTensorTla, gmMaskTensorTla, actualBlockShapeQK,
-                                                      (kvSTileRelIdx == 0), ubSBufId, l1PBufId, qkReadyFlag,
-                                                      softmaxReadyFlag, triUp, triDown, 0u, 0u, kvSStartIdx, kvSEndIdx,
-                                                      1, qSBlockSize, qNBlockSize);
-                            } else {
-                                epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
-                                                      l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize,
-                                                      qNBlockSize);
-                            }
+                            epilogueOnlineSoftmax.template operator()<false>(
+                                l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId, qkReadyFlag,
+                                softmaxReadyFlag, qTileCenterStart, kvSStartIdx, qSBlockSize, qNBlockSize);
                         }
                     } else if constexpr (maskCategory == MaskCategory::MASK_SWA) {
-                        int64_t kvSStartIdxI = static_cast<int64_t>(kvSTileIdx) * kvBaseTile;
-                        int64_t kvSEndIdxI = kvSStartIdxI + kvSTileSizeAct;
+                        const int64_t kvSStartIdxI = static_cast<int64_t>(kvSTileIdx) * kvBaseTile;
+                        const int64_t kvSEndIdxI = kvSStartIdxI + kvSTileSizeAct;
                         // Boundary intervals are half-open. Skip a mask when even the most
                         // restrictive row on that side admits every key in the tile.
                         const bool doTriUPreMask = !notPreMask && windowSizeLeftStartLen < kvSEndIdxI &&
                                                    windowSizeLeftEndLen > kvSStartIdxI + 1;
                         const bool doTriUNextMask = !notNextMask && windowSizeRightStartLen < kvSEndIdxI - 1 &&
                                                     windowSizeRightEndLen > kvSStartIdxI;
-                        if (d512) {
-                            if (doTriUPreMask || doTriUNextMask) {
-                                // Window bounds are clamped to the effective
-                                // lengths (Sk-1 / Sq-1), matching the donor;
-                                // on effective positions this clamp behaves
-                                // like an unlimited window because no token
-                                // outside [0, Sk-1] is ever visited.
-                                const int32_t left = static_cast<int32_t>(
-                                    windowSizeLeft < 0
-                                        ? kvSeqlen - 1
-                                        : AscendC::Std::min(windowSizeLeft, static_cast<int64_t>(kvSeqlen - 1)));
-                                const int32_t right = static_cast<int32_t>(
-                                    windowSizeRight < 0
-                                        ? qSeqlen - 1
-                                        : AscendC::Std::min(windowSizeRight, static_cast<int64_t>(qSeqlen - 1)));
+                        if (doTriUPreMask || doTriUNextMask) {
+                            // Clamp unlimited or oversized windows to the effective lengths.
+                            const int32_t left = static_cast<int32_t>(
+                                windowSizeLeft < 0
+                                    ? kvSeqlen - 1
+                                    : AscendC::Std::min(windowSizeLeft, static_cast<int64_t>(kvSeqlen - 1)));
+                            const int32_t right = static_cast<int32_t>(
+                                windowSizeRight < 0
+                                    ? qSeqlen - 1
+                                    : AscendC::Std::min(windowSizeRight, static_cast<int64_t>(qSeqlen - 1)));
+                            const int32_t qTileCenterStart = static_cast<int32_t>(qSTileStart + kvSeqlen - qSeqlen);
+                            const uint32_t kvSStartIdx = static_cast<uint32_t>(kvSStartIdxI);
+                            if (d512) {
+                                epilogueOnlineSoftmax.template RunPositionalD512<true>(
+                                    l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
+                                    qkReadyFlag, softmaxReadyFlag, qTileCenterStart, kvSStartIdx, qSBlockSize,
+                                    qNBlockSize, left, right);
+                            } else {
                                 epilogueOnlineSoftmax.template operator()<true>(
                                     l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId, l1PBufId,
-                                    qkReadyFlag, softmaxReadyFlag,
-                                    static_cast<int32_t>(qSTileStart + kvSeqlen - qSeqlen),
-                                    static_cast<uint32_t>(kvSStartIdxI), qSBlockSize, qNBlockSize, left, right);
-                            } else {
-                                epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
-                                                      l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize,
-                                                      qNBlockSize);
+                                    qkReadyFlag, softmaxReadyFlag, qTileCenterStart, kvSStartIdx, qSBlockSize,
+                                    qNBlockSize, left, right);
                             }
                         } else {
-                            auto gmMaskLayoutTla = tla::MakeLayout<ElementMask, LayoutMask>(2048, 2048);
-                            auto gmMaskTensorTla = tla::MakeTensor(gMask, gmMaskLayoutTla, Arch::PositionGM{});
-                            if (doTriUPreMask || doTriUNextMask) {
-                                epilogueOnlineSoftmax(
-                                    l1PTensorTla, gmMaskTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
-                                    l1PBufId, qkReadyFlag, softmaxReadyFlag, kvSStartIdxI, doTriUPreMask,
-                                    doTriUNextMask, windowSizeLeftStartLen, windowSizeLeftEndLen,
-                                    windowSizeRightStartLen, windowSizeRightEndLen, qSBlockSize, qNBlockSize, 1u);
-                            } else {
-                                epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
-                                                      l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize,
-                                                      qNBlockSize);
-                            }
+                            epilogueOnlineSoftmax(l1PTensorTla, actualBlockShapeQK, (kvSTileRelIdx == 0), ubSBufId,
+                                                  l1PBufId, qkReadyFlag, softmaxReadyFlag, qSBlockSize, qNBlockSize);
                         }
                     } else {
                         if constexpr (IsDN) {
@@ -1223,9 +1186,6 @@ class FAIKernel950 {
         // softmax
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
-        // mask
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID5);
         // rescale
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
@@ -1287,8 +1247,6 @@ class FAIKernel950 {
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID5);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID7);
