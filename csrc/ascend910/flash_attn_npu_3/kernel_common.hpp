@@ -69,8 +69,7 @@ enum class MaskType : uint32_t {
 
 enum class inputLayout : uint32_t {
     BSND = 0,
-    TND = 1,
-    BNSD = 2
+    TND = 1
 };
 }; // namespace FaiKenel
 
@@ -90,9 +89,6 @@ struct FAIKernelParams {
     GM_ADDR vNew;
     GM_ADDR seqUsedQ;
     GM_ADDR seqUsedKv;
-    // BNSD only: the allocated KV sequence length (S_alloc = k.size(2)), i.e. the
-    // KV head-plane stride in tokens. Unused (0) for BSND / TND.
-    int64_t kvSeqlenAllocated;
     // MLA absorbed decode only: the latent (nope) query. nullptr selects the
     // regular non-MLA QK head dim.
     GM_ADDR qv;
@@ -103,11 +99,10 @@ struct FAIKernelParams {
                                       GM_ADDR actualQseqlen_, GM_ADDR actualKvseqlen_, GM_ADDR o_, GM_ADDR lse_,
                                       GM_ADDR workSpace_, FAInferTilingParams tiling_, GM_ADDR kNew_ = nullptr,
                                       GM_ADDR vNew_ = nullptr, GM_ADDR seqUsedQ_ = nullptr,
-                                      GM_ADDR seqUsedKv_ = nullptr, int64_t kvSeqlenAllocated_ = 0,
-                                      GM_ADDR qv_ = nullptr)
+                                      GM_ADDR seqUsedKv_ = nullptr, GM_ADDR qv_ = nullptr)
         : q(q_), k(k_), v(v_), mask(mask_), blockTables(blockTables_), actualQseqlen(actualQseqlen_),
           actualKvseqlen(actualKvseqlen_), o(o_), lse(lse_), workSpace(workSpace_), tiling(tiling_), kNew(kNew_),
-          vNew(vNew_), seqUsedQ(seqUsedQ_), seqUsedKv(seqUsedKv_), kvSeqlenAllocated(kvSeqlenAllocated_), qv(qv_)
+          vNew(vNew_), seqUsedQ(seqUsedQ_), seqUsedKv(seqUsedKv_), qv(qv_)
     {}
 };
 

@@ -18,7 +18,6 @@ DTYPE_MAP = {
 FWD_LAYOUTS = [
     ("bsnd", "BSND", "FaiKenel::inputLayout::BSND"),
     ("tnd", "TND", "FaiKenel::inputLayout::TND"),
-    ("bnsd", "BNSD", "FaiKenel::inputLayout::BNSD"),
 ]
 
 # Backward layout key -> (display name, FAG layout constant token). The backward
@@ -27,7 +26,6 @@ FWD_LAYOUTS = [
 BWD_LAYOUTS = [
     ("bsnd", "BSND", "BSND"),
     ("tnd", "TND", "TND"),
-    ("bnsd", "BNSD", "BNSD"),
 ]
 
 PRELUDE = "// Copyright (c) 2026, Minghua Shen.\n"

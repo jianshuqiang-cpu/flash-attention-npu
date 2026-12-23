@@ -90,6 +90,11 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
         pingPongState = state;
     }
 
+    __aicore__ inline void SetPageStride(uint64_t stride)
+    {
+        pageStride = stride;
+    }
+
     template <class Resource>
     __aicore__ inline void init(Resource& resource, uint32_t nDyn, uint32_t kDyn, uint32_t KVStackLen = 512,
                                 uint32_t l1BufAddrStart = 0, uint32_t ndCopyBufAddr = 0)
@@ -110,6 +115,22 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
         // appendKV nd2nz buffer
         if (ndCopyBufAddr != 0) {
             ndCopyTensor = resource.l1Buf.template GetBufferByByte<ElementB>(ndCopyBufAddr);
+        }
+    }
+
+    __aicore__ __attribute__((noinline)) void loadQSplitHeadsFallback(AscendC::LocalTensor<ElementA> l1Q,
+                                                                      AscendC::GlobalTensor<ElementA> gA,
+                                                                      LayoutAInL1 const& layoutAInL1,
+                                                                      uint32_t tokenNumPerGroup, uint32_t embed,
+                                                                      uint32_t singleGroupHeads, uint32_t qTokenStride,
+                                                                      int64_t qHeadStride)
+    {
+        // Q head pitch (BNSD: maxQSeqlen * embed) above Nd2NzParams::srcDValue
+        LayoutA denseSrc(tokenNumPerGroup, embed, static_cast<int64_t>(qTokenStride));
+        for (uint32_t h = 0; h < singleGroupHeads; ++h) {
+            auto dstH = l1Q[static_cast<uint32_t>(
+                layoutAInL1.GetOffset(MakeCoord(static_cast<uint32_t>(h * tokenNumPerGroup), 0U)))];
+            copyGmToL1A(dstH, gA[static_cast<uint64_t>(h) * static_cast<uint64_t>(qHeadStride)], layoutAInL1, denseSrc);
         }
     }
 
@@ -135,19 +156,14 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
             LayoutA denseSrc(rowNum, embed, static_cast<int64_t>(qTokenStride));
             copyGmToL1A(l1Q, gA, layoutAInL1, denseSrc);
         } else if constexpr (SPLIT_Q_HEADS) {
-            if (static_cast<uint64_t>(qHeadStride) <= ND2NZ_SRC_D_LIMIT && qTokenStride <= ND2NZ_SRC_D_LIMIT) {
+            if (__builtin_expect(
+                    static_cast<uint64_t>(qHeadStride) <= ND2NZ_SRC_D_LIMIT && qTokenStride <= ND2NZ_SRC_D_LIMIT, 1)) {
                 LayoutA layoutSingleANd(singleGroupHeads, embed, qHeadStride);
                 copyGmToL1A(l1Q, gA, layoutAInL1, layoutSingleANd, tokenNumPerGroup, qTokenStride, tokenNumPerGroup,
                             BLOCK_SIZE, rowNumRound);
             } else {
-                // Q head pitch (BNSD: maxQSeqlen * embed) above Nd2NzParams::srcDValue
-                LayoutA denseSrc(tokenNumPerGroup, embed, static_cast<int64_t>(qTokenStride));
-                for (uint32_t h = 0; h < singleGroupHeads; ++h) {
-                    auto dstH = l1Q[static_cast<uint32_t>(
-                        layoutAInL1.GetOffset(MakeCoord(static_cast<uint32_t>(h * tokenNumPerGroup), 0U)))];
-                    copyGmToL1A(dstH, gA[static_cast<uint64_t>(h) * static_cast<uint64_t>(qHeadStride)], layoutAInL1,
-                                denseSrc);
-                }
+                loadQSplitHeadsFallback(l1Q, gA, layoutAInL1, tokenNumPerGroup, embed, singleGroupHeads, qTokenStride,
+                                        qHeadStride);
             }
         } else {
             LayoutA layoutSingleANd(singleGroupHeads, embed, qHeadStride);
@@ -192,16 +208,18 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
         actualShape[COORD_DIM1] = nowLen;
     }
 
-    __aicore__ inline void getKVOffset(uint32_t& kOffset, uint32_t nIdx, uint32_t nowNIdx, uint32_t strideKV)
+    __aicore__ inline void getKVOffset(uint64_t& kOffset, uint32_t nIdx, uint32_t nowNIdx, uint32_t strideKV)
     {
-        kOffset = nIdx * maxKVStackLen * strideKV + nowNIdx * l1NDynamic * strideKV;
+        kOffset = static_cast<uint64_t>(nIdx) * maxKVStackLen * strideKV +
+                  static_cast<uint64_t>(nowNIdx) * l1NDynamic * strideKV;
     }
 
-    __aicore__ inline void getKVOffset(AscendC::GlobalTensor<int32_t>& gBlockTable, uint32_t& kOffset, uint32_t nowNIdx,
+    __aicore__ inline void getKVOffset(AscendC::GlobalTensor<int32_t>& gBlockTable, uint64_t& kOffset, uint32_t nowNIdx,
                                        uint32_t startOffset, uint32_t strideKV, uint32_t blockSize)
     {
+        (void)blockSize;
         uint32_t blockTableId = gBlockTable.GetValue(nowNIdx);
-        kOffset = blockTableId * blockSize * strideKV + startOffset * strideKV;
+        kOffset = static_cast<uint64_t>(blockTableId) * pageStride + static_cast<uint64_t>(startOffset) * strideKV;
     }
 
     __aicore__ inline void resetBlockStart(uint32_t kvStart, uint32_t pagedBlockSize)
@@ -247,7 +265,7 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
         uint32_t embed = actualOriShape[COORD_DIM2];
 
         GemmCoord actualShape{rowNum, 0, embed};
-        uint32_t gBOffset = 0;
+        uint64_t gBOffset = 0;
 
         LayoutAInL1 layoutAInL1 = LayoutAInL1::template MakeLayout<ElementA>(rowNum, embed);
 
@@ -373,7 +391,7 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
 
     // stage the new-K sub-tile in ND layout and write it back to the
     // cache at row appendCacheRowBase + nL1Idx*l1NDynamic
-    __aicore__ inline void writebackK(AscendC::GlobalTensor<ElementB>& gB, uint32_t gBOffset, uint32_t nL1Idx,
+    __aicore__ inline void writebackK(AscendC::GlobalTensor<ElementB>& gB, uint64_t gBOffset, uint32_t nL1Idx,
                                       uint32_t nActual, uint32_t kActual, uint32_t strideKV)
     {
         if (!appendDoCopyback) {
@@ -402,11 +420,12 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
             const uint32_t pageIdx = appendCacheTableBase + segRow / appendCachePageSize;
             const uint32_t pageOff = segRow % appendCachePageSize;
             const uint32_t segLen = AscendC::Std::min(nActual - segSrc, appendCachePageSize - pageOff);
-            const uint32_t pageBase = static_cast<uint32_t>(appendGCacheTable.GetValue(pageIdx)) * appendCachePageSize;
+            const uint32_t pageId = static_cast<uint32_t>(appendGCacheTable.GetValue(pageIdx));
             AscendC::DataCopyParams ndStoreParams(segLen, kActual / BLOCK_SIZE, 0,
                                                   strideKV / BLOCK_SIZE - kActual / BLOCK_SIZE);
-            AscendC::DataCopy(appendGBCache[(uint64_t)(pageBase + pageOff) * strideKV], ndCopyTensor[segSrc * kActual],
-                              ndStoreParams);
+            AscendC::DataCopy(
+                appendGBCache[static_cast<uint64_t>(pageId) * pageStride + static_cast<uint64_t>(pageOff) * strideKV],
+                ndCopyTensor[segSrc * kActual], ndStoreParams);
             segRow += segLen;
             segSrc += segLen;
         }
@@ -438,6 +457,7 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
 
     uint32_t blockStartOffset = 0;
     uint32_t maxKVStackLen = 0;
+    uint64_t pageStride = 0;
     AscendC::LocalTensor<ElementB> ndCopyTensor;
 
     // Append-KV writeback state

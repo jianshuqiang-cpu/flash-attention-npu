@@ -51,10 +51,7 @@ struct FwdLaunchArgs {
     bool is_causal;
     bool is_local; // sliding-window attention (MASK_SWA)
     bool has_softcap;
-    KernelCommon::FaiKenel::inputLayout layout; // BSND, TND or BNSD
-    // BNSD only: the allocated KV sequence length (S_alloc = k.size(2)), i.e. the
-    // KV head-plane stride in tokens. 0 for BSND / TND.
-    int64_t kv_seqlen_allocated;
+    KernelCommon::FaiKenel::inputLayout layout; // BSND or TND
     uint8_t* qDevice;
     uint8_t* kDevice;
     uint8_t* vDevice;
@@ -80,7 +77,7 @@ struct FwdLaunchArgs {
 // cross-frontend mismatch.
 static_assert(std::is_trivially_copyable<FwdLaunchArgs>::value, "cross-frontend launch ABI");
 static_assert(std::is_standard_layout<FwdLaunchArgs>::value, "cross-frontend launch ABI");
-static_assert(offsetof(FwdLaunchArgs, qDevice) == 48, "cross-frontend launch ABI");
+static_assert(offsetof(FwdLaunchArgs, qDevice) == 40, "cross-frontend launch ABI");
 
 // Per-(dtype, layout) implementation, defined in autogen/fwd_dispatch_<dtype>_<layout>.cpp
 // via fwd_dispatch_impl.hpp. Each TU instantiates one launch_fwd_dtype<DType, kLayout>.

@@ -144,56 +144,39 @@ extern template void bwd_dispatch_run<bfloat16_t, 0, false>(const BwdLaunchArgs&
 extern template void bwd_dispatch_run<bfloat16_t, 0, true>(const BwdLaunchArgs& a);
 extern template void bwd_dispatch_run<bfloat16_t, 1, false>(const BwdLaunchArgs& a);
 extern template void bwd_dispatch_run<bfloat16_t, 1, true>(const BwdLaunchArgs& a);
-extern template void bwd_dispatch_run<bfloat16_t, 2, false>(const BwdLaunchArgs& a);
-extern template void bwd_dispatch_run<bfloat16_t, 2, true>(const BwdLaunchArgs& a);
 extern template void bwd_dispatch_run<half, 0, false>(const BwdLaunchArgs& a);
 extern template void bwd_dispatch_run<half, 0, true>(const BwdLaunchArgs& a);
 extern template void bwd_dispatch_run<half, 1, false>(const BwdLaunchArgs& a);
 extern template void bwd_dispatch_run<half, 1, true>(const BwdLaunchArgs& a);
-extern template void bwd_dispatch_run<half, 2, false>(const BwdLaunchArgs& a);
-extern template void bwd_dispatch_run<half, 2, true>(const BwdLaunchArgs& a);
 
-// Dtype-agnostic host entry (declared in bwd_dispatch.hpp): the is_bf16 x
-// layout selection happens here, device-side, so host TUs never name the ASC
-// dtype types. BSND=0 / TND=1 / BNSD=2 (fag_kernel_common.hpp). References
-// the per-(dtype, layout) instantiations in the autogen TUs; resolved at
-// link time.
 [[gnu::used]] inline void launch_bwd_dispatch(uint32_t layout, const BwdLaunchArgs& a)
 {
     if (a.is_bf16) {
         if (a.is_softcap) {
-            if (layout == 0) {
-                bwd_dispatch_run<bfloat16_t, 0, true>(a);
-            } else if (layout == 1) {
+            if (layout == 1) {
                 bwd_dispatch_run<bfloat16_t, 1, true>(a);
             } else {
-                bwd_dispatch_run<bfloat16_t, 2, true>(a);
+                bwd_dispatch_run<bfloat16_t, 0, true>(a);
             }
         } else {
-            if (layout == 0) {
-                bwd_dispatch_run<bfloat16_t, 0, false>(a);
-            } else if (layout == 1) {
+            if (layout == 1) {
                 bwd_dispatch_run<bfloat16_t, 1, false>(a);
             } else {
-                bwd_dispatch_run<bfloat16_t, 2, false>(a);
+                bwd_dispatch_run<bfloat16_t, 0, false>(a);
             }
         }
     } else {
         if (a.is_softcap) {
-            if (layout == 0) {
-                bwd_dispatch_run<half, 0, true>(a);
-            } else if (layout == 1) {
+            if (layout == 1) {
                 bwd_dispatch_run<half, 1, true>(a);
             } else {
-                bwd_dispatch_run<half, 2, true>(a);
+                bwd_dispatch_run<half, 0, true>(a);
             }
         } else {
-            if (layout == 0) {
-                bwd_dispatch_run<half, 0, false>(a);
-            } else if (layout == 1) {
+            if (layout == 1) {
                 bwd_dispatch_run<half, 1, false>(a);
             } else {
-                bwd_dispatch_run<half, 2, false>(a);
+                bwd_dispatch_run<half, 0, false>(a);
             }
         }
     }

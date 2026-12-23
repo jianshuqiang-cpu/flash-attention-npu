@@ -30,6 +30,7 @@
 #include "catlass/layout/layout.hpp"
 
 #include "kernel_common.hpp"
+#include "../common/fwd_batch_offsets.hpp"
 #include "kernel_operator.h"
 #include "tilingdata.h"
 using namespace Catlass;
@@ -189,7 +190,7 @@ class FAInferKernel {
         maxKvSeqlen = fATilingData->maxKvSeqlen;
         kvNewSeqlen = fATilingData->kvNewSeqlen;
         kvCacheSeqlen = fATilingData->kvCacheSeqlen;
-        kvSeqlenAllocated = params.kvSeqlenAllocated;
+        storage = params.tiling.storage;
 
         // FD workspace sizing: reserve head of workspace for gLseFD/gOFD.
         uint64_t Lsesize = 0;
@@ -251,41 +252,14 @@ class FAInferKernel {
             gQ,     gK,   gV, gBlockTable, gActualQseqlen, gActualKvseqlen, gSeqUsedQ, gSeqUsedKv, gO, gLse,
             gLseFD, gOFD, gS, gP,          gOTmp,          gOUpdate,        gKNew,     gVNew,      gQv};
 
-        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::BNSD) {
-            // BNSD: (batch, head, seq, dim). Adjacent tokens within a head are
-            // `embed`/`embedV` apart; adjacent heads are maxQSeqlen*embed for Q and
-            // kvSeqlenAllocated*embed(V) apart for the KV cache.
-            strideQ = static_cast<uint64_t>(embed);
-            strideO = static_cast<uint64_t>(embedV);
-            strideK = PAGED_CACHE_FLAG ? params.tiling.keyTokenStride : static_cast<uint64_t>(embed);
-            strideV = PAGED_CACHE_FLAG ? params.tiling.valueTokenStride : static_cast<uint64_t>(embedV);
-            qHeadStride = static_cast<uint64_t>(maxQSeqlen) * embed;
-            oHeadStride = static_cast<uint64_t>(maxQSeqlen) * embedV;
-            strideQv = static_cast<uint64_t>(embedV);
-            qvHeadStride = static_cast<uint64_t>(maxQSeqlen) * embedV;
-            kvHeadStrideK =
-                PAGED_CACHE_FLAG ? params.tiling.keyHeadStride : static_cast<uint64_t>(kvSeqlenAllocated) * embed;
-            kvHeadStrideV =
-                PAGED_CACHE_FLAG ? params.tiling.valueHeadStride : static_cast<uint64_t>(kvSeqlenAllocated) * embedV;
-        } else {
-            // BSND / TND: (batch|token, seq, head, dim). Adjacent heads are
-            // `embed`/`embedV` apart; adjacent tokens are qHeads*embed (Q) or
-            // kvHeads*embed(V) (KV).
-            strideQ = static_cast<uint64_t>(qHeads * embed);
-            strideO = static_cast<uint64_t>(qHeads * embedV);
-            strideK = PAGED_CACHE_FLAG ? params.tiling.keyTokenStride : static_cast<uint64_t>(kvHeads * embed);
-            strideV = PAGED_CACHE_FLAG ? params.tiling.valueTokenStride : static_cast<uint64_t>(kvHeads * embedV);
-            qHeadStride = static_cast<uint64_t>(embed);
-            oHeadStride = static_cast<uint64_t>(embedV);
-            strideQv = static_cast<uint64_t>(qHeads * embedV);
-            qvHeadStride = static_cast<uint64_t>(embedV);
-            kvHeadStrideK = PAGED_CACHE_FLAG ? params.tiling.keyHeadStride : static_cast<uint64_t>(embed);
-            kvHeadStrideV = PAGED_CACHE_FLAG ? params.tiling.valueHeadStride : static_cast<uint64_t>(embedV);
-        }
-        // Q/K/V are read with the input layout's strides (BNSD stays zero-copy), but
-        // O is always addressed with BSND semantics so the returned tensor is a
-        // contiguous (B, S, H, D) block regardless of the input layout. The head
-        // plane is D wide and the token stride is H*D in BSND.
+        strideQ = static_cast<uint64_t>(storage.q.token);
+        strideK = static_cast<uint64_t>(storage.k.token);
+        strideV = static_cast<uint64_t>(storage.v.token);
+        qHeadStride = static_cast<uint64_t>(storage.q.head);
+        strideQv = static_cast<uint64_t>(storage.qv.token);
+        qvHeadStride = static_cast<uint64_t>(storage.qv.head);
+        kvHeadStrideK = static_cast<uint64_t>(storage.k.head);
+        kvHeadStrideV = static_cast<uint64_t>(storage.v.head);
         strideO = static_cast<uint64_t>(qHeads * embedV);
         oHeadStride = static_cast<uint64_t>(embedV);
 
@@ -361,9 +335,10 @@ class FAInferKernel {
         blockMmadPV.SetPingPongState(&pingPongState);
         // MLA absorbed: QK K source is the latent cache (v), so QK pages
         // use the value page stride; rope tail stride set in SetMlaRopeK.
-        keyPageStride = params.tiling.keyPageStride;
-        blockMmadQK.SetPageStride(mlaAbsorbed ? params.tiling.valuePageStride : params.tiling.keyPageStride);
-        blockMmadPV.SetPageStride(params.tiling.valuePageStride);
+        keyPageStride = static_cast<uint64_t>(storage.k.outer);
+        blockMmadQK.SetPageStride(mlaAbsorbed ? static_cast<uint64_t>(storage.v.outer)
+                                              : static_cast<uint64_t>(storage.k.outer));
+        blockMmadPV.SetPageStride(static_cast<uint64_t>(storage.v.outer));
 
         uint32_t L1_QK_SIZE = qL1Rows * qL1DynNum * sizeof(ElementQ);
         uint32_t qkKPoolSize = nDynNum * kDynNum * sizeof(ElementK) * DOUBLE_BUFFER;
@@ -430,7 +405,7 @@ class FAInferKernel {
         if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
             // LSE is (num_heads, q.size(0)). Host passes that length; it may
             // exceed cu_seqlens_q[-1] when the packed tail is unused.
-            totalQTokens = static_cast<uint32_t>(params.tiling.totalQTokens);
+            totalQTokens = static_cast<uint32_t>(storage.totalQTokens);
         }
 
         StackDescriptor descriptors[STACK_SLOTS];
@@ -753,67 +728,19 @@ class FAInferKernel {
         // Per batch KV length from the caller, already includes the appended new KV
         uint32_t kvSeqlen = kvSeqlenCur;
         uint32_t kvSeqlenOld = appendKVFlag ? (kvSeqlenCur - kvNewSeqlen) : kvSeqlenCur;
-        uint32_t prevQSeqlenSum = 0;
-        uint32_t prevKvSeqlenSum = 0;
-
-        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-            prevQSeqlenSum = static_cast<uint32_t>(gActualQseqlen.GetValue(BIdx));
-            if constexpr (!PAGED_CACHE_FLAG) {
-                prevKvSeqlenSum = (kvSeqlenAllocated != 0) ? static_cast<uint64_t>(BIdx) * kvSeqlenAllocated
-                                                           : static_cast<uint64_t>(gActualKvseqlen.GetValue(BIdx));
-            }
-        } else {
-            // BSND: Q/O/LSE per-batch storage step is maxQSeqlen.
-            prevQSeqlenSum = BIdx * maxQSeqlen;
-            if constexpr (!PAGED_CACHE_FLAG) {
-                // BSND K seqlens are not variable, just multiply by the batch index to get the offset.
-                prevKvSeqlenSum = static_cast<uint64_t>(BIdx) * kvSeqlenAllocated;
-            }
-        }
-
-        uint64_t oBOffset;
+        const FwdBatchOffsets batchOffsets =
+            GetFwdBatchOffsets<INPUT_LAYOUT == FaiKenel::inputLayout::TND, PAGED_CACHE_FLAG>(
+                storage, BIdx, maxQSeqlen, qHeads, maxNumBlocksPerBatch, gActualQseqlen, gActualKvseqlen);
 #ifdef __DAV_C220_CUBE__
-        uint64_t qBOffset;
-        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::BNSD) {
-            // BNSD: batch b starts at head 0 of token 0, i.e. (b*qHeads)*S_alloc*D.
-            // prevQSeqlenSum == b*maxQSeqlen, so the plain prevQSeqlenSum*strideQ
-            // form (BSND/TND) would be missing the qHeads factor here.
-            qBOffset = static_cast<uint64_t>(BIdx) * qHeads * qHeadStride;
-        } else {
-            qBOffset = static_cast<uint64_t>(prevQSeqlenSum) * strideQ;
-        }
+        const uint64_t qBOffset = batchOffsets.q;
+        const uint64_t qvBOffset = batchOffsets.qv;
 #endif
-        // O is always contiguous BSND: one batch is prevQSeqlenSum rows of strideO.
-        oBOffset = static_cast<uint64_t>(prevQSeqlenSum) * strideO;
-        uint64_t kBOffset = 0;
-        uint64_t vBOffset = 0;
-        uint64_t blockBOffset = 0;
-        if constexpr (!PAGED_CACHE_FLAG) {
-            if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::BNSD) {
-                kBOffset = static_cast<uint64_t>(BIdx) * kvHeads * kvHeadStrideK;
-                vBOffset = static_cast<uint64_t>(BIdx) * kvHeads * kvHeadStrideV;
-            } else {
-                kBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideK;
-                vBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideV;
-            }
-        } else {
-            blockBOffset = static_cast<uint64_t>(BIdx) * static_cast<uint64_t>(maxNumBlocksPerBatch);
-        }
-        // LSE output is head-major (BNS). The batch base and the per-head stride
-        // depend on layout:
-        //   TND  -> {num_heads, q.size(0)}: batch folded into global token,
-        //           head stride = totalQTokens (may exceed cu_seqlens_q[-1])
-        //   BSND -> {batch, num_heads, seqlen_q}: batch base = prevQSeqlenSum*qHeads, head stride = maxQSeqlen
-        //   BNSD -> same (B, num_heads, seqlen_q) storage as BSND.
-        uint64_t lseBOffset;
-        uint32_t lseHeadStride;
-        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-            lseBOffset = static_cast<uint64_t>(prevQSeqlenSum);
-            lseHeadStride = totalQTokens;
-        } else {
-            lseBOffset = static_cast<uint64_t>(prevQSeqlenSum) * qHeads;
-            lseHeadStride = maxQSeqlen;
-        }
+        const uint64_t oBOffset = batchOffsets.outputToken * strideO;
+        const uint64_t kBOffset = batchOffsets.k;
+        const uint64_t vBOffset = batchOffsets.v;
+        const uint64_t blockBOffset = batchOffsets.blockTable;
+        const uint64_t lseBOffset = batchOffsets.lse;
+        const uint32_t lseHeadStride = (INPUT_LAYOUT == FaiKenel::inputLayout::TND) ? totalQTokens : maxQSeqlen;
 
         uint32_t curQNBlockTile =
             fusedHeadTile != 0U ? fusedHeadTile : GetQNBlockTile(qSeqlen, groupSize, mlaDecodePerf);
@@ -851,26 +778,19 @@ class FAInferKernel {
 #ifdef __DAV_C220_CUBE__
         uint64_t gmOffsetQ = qBOffset + static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * strideQ +
                              static_cast<uint64_t>(qNStartIdx) * qHeadStride;
-        // MLA absorbed: latent query shares Q's token/head indexing but its
-        // own pitch; BNSD batch base adds qHeads, BSND/TND use token stride.
-        uint64_t qvBOffset;
-        if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::BNSD) {
-            qvBOffset = static_cast<uint64_t>(BIdx) * qHeads * qvHeadStride;
-        } else {
-            qvBOffset = static_cast<uint64_t>(prevQSeqlenSum) * strideQv;
-        }
         uint64_t gmOffsetQv = qvBOffset + static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * strideQv +
                               static_cast<uint64_t>(qNStartIdx) * qvHeadStride;
         uint64_t gmOffsetK = kBOffset + static_cast<uint64_t>(kvNIdx) * kvHeadStrideK;
-        // newkv are (b, s_new, h_k, d); batch b starts at b * kvNewSeqlen tokens.
-        uint64_t gmOffsetKNew =
-            appendKVFlag ? static_cast<uint64_t>(BIdx) * kvNewSeqlen * strideK + static_cast<uint64_t>(kvNIdx * embed)
-                         : 0;
+        uint64_t gmOffsetKNew = appendKVFlag
+                                    ? static_cast<uint64_t>(BIdx) * kvNewSeqlen * (kvHeads * embed) +
+                                          static_cast<uint64_t>(kvNIdx * embed)
+                                    : 0;
 #endif
         uint64_t gmOffsetV = vBOffset + static_cast<uint64_t>(kvNIdx) * kvHeadStrideV;
-        uint64_t gmOffsetVNew =
-            appendKVFlag ? static_cast<uint64_t>(BIdx) * kvNewSeqlen * strideV + static_cast<uint64_t>(kvNIdx * embedV)
-                         : 0;
+        uint64_t gmOffsetVNew = appendKVFlag
+                                    ? static_cast<uint64_t>(BIdx) * kvNewSeqlen * (kvHeads * embedV) +
+                                          static_cast<uint64_t>(kvNIdx * embedV)
+                                    : 0;
         uint64_t gmOffsetO = oBOffset + static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * strideO +
                              static_cast<uint64_t>(qNStartIdx) * oHeadStride;
         // head-major: base + head*headStride + qToken
@@ -1392,8 +1312,7 @@ class FAInferKernel {
     // Append-KV: per-batch new length (0 = disabled) and cache capacity.
     uint32_t kvNewSeqlen;
     uint32_t kvCacheSeqlen;
-    // BNSD only: allocated KV sequence length (KV head-plane pitch in tokens).
-    int64_t kvSeqlenAllocated;
+    FwdStorageParams storage;
 
     // Q/K/V row (token) strides and per-head plane pitches. BSND/TND use the packed
     // forms (head stride = embed(V), token stride = H*embed(V)); BNSD swaps them
@@ -1441,7 +1360,7 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
                                    GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse, GM_ADDR actualQseqlen,
                                    GM_ADDR actualKvseqlen, GM_ADDR workspace, FAInferTilingParams tiling, GM_ADDR kNew,
                                    GM_ADDR vNew, GM_ADDR seqUsedQ = nullptr, GM_ADDR seqUsedKv = nullptr,
-                                   int64_t kvSeqlenAllocated = 0, GM_ADDR qv = nullptr)
+                                   GM_ADDR qv = nullptr)
 {
     AscendC::SetSyncBaseAddr(fftsAddr);
 
@@ -1469,7 +1388,7 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
 
     using L1TileShapeQK = GemmShape<Q_TILE_CEIL, 128, 128>;
     using L0TileShapeQK = GemmShape<128, 128, 128>;
-    using DispatchPolicyQK = Gemm::MmadAtlasA2FAIQKT<PagedCacheFlag, true, inLayout == FaiKenel::inputLayout::BNSD>;
+    using DispatchPolicyQK = Gemm::MmadAtlasA2FAIQKT<PagedCacheFlag, true, true>;
     using QType = Gemm::GemmType<ElementQ, LayoutQ>;
     using KType = Gemm::GemmType<ElementK, LayoutK>;
     using SType = Gemm::GemmType<ElementS, LayoutS>;
@@ -1496,8 +1415,8 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
 
     using SplitInfoType = splitNode[25];
     using CombineScale = Epilogue::Block::CombineScale<OType, LseType, SplitInfoType>;
-    FAIKernelParams params{q,         k,      v,    mask, blockTables, actualQseqlen, actualKvseqlen,    o, lse,
-                           workspace, tiling, kNew, vNew, seqUsedQ,    seqUsedKv,     kvSeqlenAllocated, qv};
+    FAIKernelParams params{q,         k,      v,    mask, blockTables, actualQseqlen, actualKvseqlen, o, lse,
+                           workspace, tiling, kNew, vNew, seqUsedQ,    seqUsedKv,     qv};
     auto* fATilingData = reinterpret_cast<__gm__ FAInferTilingData*>(tiling.tilingDataAddr);
     const bool mlaDecodePerf = fATilingData->mlaDecodePerf != 0U;
     const bool useFlashDecode = (fATilingData->flashDecodeFlag != 0U) && (PagedCacheFlag || mlaDecodePerf);

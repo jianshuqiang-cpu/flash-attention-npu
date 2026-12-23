@@ -40,7 +40,6 @@ struct FwdLaunchArgs {
     bool return_softmax = false;
     bool has_dropout = false;
     KernelCommon::FaiKenel::inputLayout layout = KernelCommon::FaiKenel::inputLayout::BSND;
-    int64_t kv_seqlen_allocated = 0; // Dense cache capacity, or BNSD fixed-attention KV head-plane width.
     uint8_t* alibiSlopesDevice;
     uint8_t* qDevice;
     uint8_t* kDevice;
@@ -55,6 +54,7 @@ struct FwdLaunchArgs {
     uint8_t* kvSeqDevice;
     uint8_t* workspaceDevice;
     uint8_t* tilingDevice;
+    FwdStorageParams storage{};
 };
 
 // Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs
@@ -64,7 +64,7 @@ struct FwdLaunchArgs {
 // cross-frontend mismatch.
 static_assert(std::is_trivially_copyable<FwdLaunchArgs>::value, "cross-frontend launch ABI");
 static_assert(std::is_standard_layout<FwdLaunchArgs>::value, "cross-frontend launch ABI");
-static_assert(offsetof(FwdLaunchArgs, alibiSlopesDevice) == 48, "cross-frontend launch ABI");
+static_assert(offsetof(FwdLaunchArgs, alibiSlopesDevice) == 40, "cross-frontend launch ABI");
 
 // Per-(dtype, layout) implementation, defined in autogen/fwd_dispatch_<dtype>_<layout>.cpp.
 // Each TU instantiates one launch_fwd_impl<DType, kLayout> (BSND: 6 FAInfer variants,

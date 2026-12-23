@@ -47,6 +47,7 @@ using fa_window::NormalizeAttentionWindow;
 #include "fag_tiling.cpp"
 #include "bwd_dispatch.hpp"
 #include "combine_dispatch.hpp"
+#include "../common/fwd_tensor_view.hpp"
 #include <cmath>
 
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
@@ -133,9 +134,6 @@ std::vector<at::Tensor> mha_fwd(
     TORCH_CHECK(k.dtype() == q_dtype, "query and key must have the same dtype");
     TORCH_CHECK(v.dtype() == q_dtype, "query and value must have the same dtype");
 
-    TORCH_CHECK(q.stride(-1) == 1, "Input tensor q must have contiguous last dimension");
-    TORCH_CHECK(k.stride(-1) == 1, "Input tensor k must have contiguous last dimension");
-    TORCH_CHECK(v.stride(-1) == 1, "Input tensor v must have contiguous last dimension");
     uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
     uint32_t launchBlockDim = blockDim;
     at::Tensor seqlens_k, block_table, out;
@@ -145,15 +143,6 @@ std::vector<at::Tensor> mha_fwd(
     const bool paged_KV = page_table_.has_value();
     const bool is_varlen_q = cu_seqlens_q_.has_value();
     const bool is_varlen_kv = cu_seqlens_k_.has_value();
-
-    // FA4 uses fixed packed strides for Q and for dense K/V. The Python
-    // interface follows FIA and materializes unsupported views, while these
-    // checks protect direct callers from silent misaddressing.
-    TORCH_CHECK(q.is_contiguous(), "Input tensor q must be contiguous because FA4 uses packed Q strides");
-    if (!paged_KV) {
-        TORCH_CHECK(k.is_contiguous(), "Dense key tensor must be contiguous because FA4 uses packed KV strides");
-        TORCH_CHECK(v.is_contiguous(), "Dense value tensor must be contiguous because FA4 uses packed KV strides");
-    }
 
     if (paged_KV) {
         auto page_table = page_table_.value();
@@ -193,18 +182,9 @@ std::vector<at::Tensor> mha_fwd(
     TORCH_CHECK(!min_seqlen_k_.has_value(), "NPU FlashAttention does not support min_seqlen_k");
     TORCH_CHECK(!gather_kv_indices_.has_value(), "NPU FlashAttention does not support gather_kv_indices");
 
-    // Input layout (Q/K/V share one layout): 0 = TND (varlen packed),
-    // 1 = BSND, 2 = BNSD. TND is exactly the cu_seqlens_q (varlen-q) form, and
-    // varlen-q is only supported with TND.
+    // Input layout: 0 = TND (varlen packed), 1 = BSND, 2 = BNSD (legacy).
     TORCH_CHECK(layout >= 0 && layout <= 2, "layout must be 0 (TND), 1 (BSND) or 2 (BNSD)");
     const bool is_tnd_layout = (layout == 0);
-    const bool is_bnsd_layout = (layout == 2);
-    if (is_bnsd_layout) {
-        TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4,
-                    "layout 2 (BNSD) requires rank-4 q, k, v of shape (batch, heads, seqlen, dim)");
-        TORCH_CHECK(!paged_KV, "layout 2 (BNSD) does not support paged KV cache");
-        TORCH_CHECK(!is_varlen_kv, "layout 2 (BNSD) does not support cu_seqlens_k");
-    }
 
     if (is_varlen_kv) {
         cu_seqlens_k = cu_seqlens_k_.value();
@@ -213,47 +193,29 @@ std::vector<at::Tensor> mha_fwd(
     if (paged_KV) {
         block_table = page_table_.value();
     }
-    // MLA: v head dim differs from q/k; prefill q/k=(..,192) v=(..,128);
-    // absorbed decode q=(..,64) q_v=(..,512) k=(..,64) v=(..,512); else equal.
+    at::Tensor q_view = q;
+    at::Tensor k_view = k;
+    at::Tensor v_view = v;
     const bool has_q_v = q_v_.has_value();
-    int head_size_v = static_cast<int>(v.size(-1));
+    at::Tensor qv_view = has_q_v ? q_v_.value() : at::Tensor();
+    PrepareFwdViews(layout, is_varlen_q, is_varlen_kv, paged_KV, /*appendKV=*/false, q_view, k_view, v_view,
+                    has_q_v ? &qv_view : nullptr);
+
+    int head_size_v = static_cast<int>(v_view.size(-1));
     if (has_q_v) {
-        const at::Tensor& q_v = q_v_.value();
-        TORCH_CHECK(q_v.dtype() == q_dtype, "q_v must have the same dtype as q");
-        TORCH_CHECK(q_v.is_contiguous(), "Input tensor q_v must be contiguous because FA4 uses packed Qv strides");
-        TORCH_CHECK(q_v.size(-1) == v.size(-1),
-                    "q_v and v must share the same last (latent) dimension; got q_v=", q_v.size(-1),
-                    " and v=", v.size(-1));
-        head_size_v = static_cast<int>(q_v.size(-1));
+        TORCH_CHECK(qv_view.dtype() == q_dtype, "q_v must have the same dtype as q");
+        TORCH_CHECK(qv_view.size(-1) == v_view.size(-1),
+                    "q_v and v must share the same last (latent) dimension; got q_v=", qv_view.size(-1),
+                    " and v=", v_view.size(-1));
+        head_size_v = static_cast<int>(qv_view.size(-1));
     }
-    // MLA is selected from the shape signature: an explicit q_v tensor, or a
-    // value head dim that differs from the query/key head dim.
-    const bool is_mla = has_q_v || (q.size(-1) != v.size(-1));
+    const bool is_mla = has_q_v || (q_view.size(-1) != v_view.size(-1));
     if (is_mla) {
-        TORCH_CHECK(!has_q_v || q.size(-1) <= 256, "MLA absorbed decode requires a query head dim <= 256");
+        TORCH_CHECK(!has_q_v || q_view.size(-1) <= 256, "MLA absorbed decode requires a query head dim <= 256");
         TORCH_CHECK(head_size_v >= 1 && head_size_v <= 512, "MLA value head dimension must be in [1, 512]; got ",
                     head_size_v);
     }
-    if (out_.has_value()) {
-        out = out_.value();
-        TORCH_CHECK(out.dtype() == q_dtype, "output must have the same dtype as inputs");
-        TORCH_CHECK(out.is_contiguous(), "Output tensor must be contiguous because FA4 uses packed output strides");
-    } else if (is_bnsd_layout) {
-        // BNSD (B,H,S,D) input: the kernel reads BNSD but writes contiguous BSND, so
-        // allocate the output as (B, S, H, dv) instead of empty_like(q) == (B,H,S,D).
-        // Precede the MLA branch: an MLA BNSD q is (B,H,S,dq), so q.sizes()
-        // would give wrong dv; MLA's dv is head_size_v (equal for non-MLA).
-        out = torch::empty({q.size(0), q.size(2), q.size(1), static_cast<int64_t>(head_size_v)}, q.options());
-    } else if (is_mla) {
-        // MLA output uses the value (latent) head dim, which differs from q's.
-        // Keep q's rank/layout: BSND (B,S,H,dv) and packed TND (total,H,dv).
-        auto out_sizes = q.sizes().vec();
-        out_sizes.back() = head_size_v;
-        out = torch::empty(out_sizes, q.options());
-    } else {
-        out = torch::empty_like(q);
-    }
-    const auto sizes = q.sizes();
+    const auto sizes = q_view.sizes();
 
     int batch_size = 0;
     int seqlen_q = 0;
@@ -264,46 +226,34 @@ std::vector<at::Tensor> mha_fwd(
         seqlen_q = static_cast<int>(max_seqlen_q_.value());
         num_heads = sizes[1];
         head_size_og = sizes[2];
-    } else if (is_bnsd_layout) {
-        // BNSD: (batch, heads, seqlen, dim)
-        batch_size = sizes[0];
-        num_heads = sizes[1];
-        seqlen_q = sizes[2];
-        head_size_og = sizes[3];
     } else {
         batch_size = sizes[0];
         seqlen_q = sizes[1];
         num_heads = sizes[2];
         head_size_og = sizes[3];
     }
+    if (out_.has_value()) {
+        out = out_.value();
+        TORCH_CHECK(out.dtype() == q_dtype, "output must have the same dtype as inputs");
+        TORCH_CHECK(out.is_contiguous(), "Output tensor must be contiguous because FA4 uses packed output strides");
+    } else if (is_varlen_q) {
+        out = torch::empty({sizes[0], num_heads, static_cast<int64_t>(head_size_v)}, q_view.options());
+    } else {
+        out = torch::empty({batch_size, seqlen_q, num_heads, static_cast<int64_t>(head_size_v)}, q_view.options());
+    }
     const float softmax_scale = softmax_scale_.has_value() ? static_cast<float>(softmax_scale_.value())
                                                            : 1.0f / std::sqrt(static_cast<float>(head_size_og));
     if (paged_KV) {
-        TORCH_CHECK(k.dim() == 4 && v.dim() == 4,
+        TORCH_CHECK(k_view.dim() == 4 && v_view.dim() == 4,
                     "paged KV cache must have shape (num_pages, page_size, num_heads, head_dim)");
-        TORCH_CHECK(k.size(0) == v.size(0) && k.size(1) == v.size(1) && k.size(2) == v.size(2),
+        TORCH_CHECK(k_view.size(0) == v_view.size(0) && k_view.size(1) == v_view.size(1) &&
+                        k_view.size(2) == v_view.size(2),
                     "paged key/value caches must have matching page, page-size, and head dimensions");
-        const int64_t keyPageElements = k.size(1) * k.size(2) * k.size(3);
-        const int64_t valuePageElements = v.size(1) * v.size(2) * v.size(3);
-        const bool keyBBND = k.stride(1) == k.size(2) * k.size(3) && k.stride(2) == k.size(3) && k.stride(3) == 1;
-        const bool valueBBND = v.stride(1) == v.size(2) * v.size(3) && v.stride(2) == v.size(3) && v.stride(3) == 1;
-        const bool keyBNBD = k.stride(1) == k.size(3) && k.stride(2) == k.size(1) * k.size(3) && k.stride(3) == 1;
-        const bool valueBNBD = v.stride(1) == v.size(3) && v.stride(2) == v.size(1) * v.size(3) && v.stride(3) == 1;
-        TORCH_CHECK((keyBBND && valueBBND) || (keyBNBD && valueBNBD),
-                    "paged key/value caches must use the same BBND or BNBD inner layout; only dimension 0 may "
-                    "otherwise be non-contiguous");
-        TORCH_CHECK(k.size(0) <= 1 || k.stride(0) >= keyPageElements,
-                    "paged key cache first-axis stride must not overlap physical pages");
-        TORCH_CHECK(v.size(0) <= 1 || v.stride(0) >= valuePageElements,
-                    "paged value cache first-axis stride must not overlap physical pages");
     }
     const int max_num_blocks_per_seq = !paged_KV ? 0 : block_table.size(1);
-    const int num_blocks = !paged_KV ? 0 : k.size(0);
-    const int page_block_size = !paged_KV ? 128 : k.size(1);
-    // BNSD k is (batch, heads, seqlen, dim) -> heads at dim 1; varlen k is
-    // (total, heads, dim) -> heads at dim 1; BSND k is (batch, seqlen, heads, dim)
-    // -> heads at dim 2.
-    const int num_heads_k = (is_bnsd_layout || k.dim() == 3) ? k.size(1) : k.size(2);
+    const int num_blocks = !paged_KV ? 0 : k_view.size(0);
+    const int page_block_size = !paged_KV ? 128 : k_view.size(1);
+    const int num_heads_k = k_view.dim() == 3 ? k_view.size(1) : k_view.size(2);
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     // head dim 512 routes to the head-dim-split layout; Q rank and page_table
     // select TND/BSND and paged/dense, so neither is restricted.
@@ -333,9 +283,8 @@ std::vector<at::Tensor> mha_fwd(
                 cu_seqlens_k.slice(0, 1, cu_seqlens_k.size(0)) - cu_seqlens_k.slice(0, 0, cu_seqlens_k.size(0) - 1);
             seqlens_k = seqlens_k.to(torch::kInt32);
         } else {
-            // BNSD k is (batch, heads, seqlen, dim) -> seqlen at dim 2.
-            int64_t seqlen_k_val = is_bnsd_layout ? k.size(2) : k.size(1);
-            seqlens_k = at::full({batch_size}, seqlen_k_val, at::dtype(torch::kInt32).device(k.device()));
+            int64_t seqlen_k_val = k_view.size(1);
+            seqlens_k = at::full({batch_size}, seqlen_k_val, at::dtype(torch::kInt32).device(k_view.device()));
         }
     }
 
@@ -397,18 +346,10 @@ std::vector<at::Tensor> mha_fwd(
         }
     }
 
-    // BNSD allocates a fixed per-head KV plane of length k.size(2); the used KV
-    // length may not exceed it. Other layouts pack KV densely (no over-allocation).
-    const int64_t kv_seqlen_allocated = is_bnsd_layout ? static_cast<int64_t>(k.size(2)) : 0;
-    if (is_bnsd_layout) {
-        TORCH_CHECK(max_kv_seqlen <= kv_seqlen_allocated,
-                    "BNSD layout requires the used KV length (max cache_seqlens) <= k.size(2) (allocated KV length)");
-    }
-
     const int64_t declared_k = max_seqlen_k_.value_or(
         paged_KV ? static_cast<int64_t>(max_num_blocks_per_seq) * page_block_size
-                 : (k.dim() == 4 ? (is_bnsd_layout ? k.size(2) : k.size(1))
-                                 : (use_explicit_metadata ? k.size(0) : static_cast<int64_t>(max_kv_seqlen))));
+                 : (k_view.dim() == 4 ? k_view.size(1)
+                                      : (use_explicit_metadata ? k_view.size(0) : static_cast<int64_t>(max_kv_seqlen))));
     NormalizeAttentionWindow(is_causal, seqlen_q, declared_k, window_size_left, window_size_right, is_causal, is_local);
 
     // Per-call runtime values (block/scale/mask) never live in the reusable
@@ -707,9 +648,9 @@ std::vector<at::Tensor> mha_fwd(
     uint64_t fftsAddr{0};
     uint32_t fftsLen{0};
     rtError_t error = rtGetC2cCtrlAddr(&fftsAddr, &fftsLen);
-    auto qDevice = static_cast<uint8_t*>(q.data_ptr());
-    auto kDevice = static_cast<uint8_t*>(k.data_ptr());
-    auto vDevice = static_cast<uint8_t*>(v.data_ptr());
+    auto qDevice = static_cast<uint8_t*>(q_view.data_ptr());
+    auto kDevice = static_cast<uint8_t*>(k_view.data_ptr());
+    auto vDevice = static_cast<uint8_t*>(v_view.data_ptr());
     uint8_t* blockTableDevice = nullptr;
     if (paged_KV) {
         blockTableDevice = static_cast<uint8_t*>(block_table.data_ptr());
@@ -719,10 +660,6 @@ std::vector<at::Tensor> mha_fwd(
     auto kvSeqDevice = static_cast<uint8_t*>(seqlenk_gpu_tensor.data_ptr());
     auto workspaceDevice = static_cast<uint8_t*>(workspace_tensor.data_ptr());
     auto softmaxLseDevice = static_cast<uint8_t*>(softmaxlse.data_ptr());
-    // Forward kernel launches live in fwd_dispatch_<dtype>_<layout>.cpp. The
-    // Q/K/V input layout is selected at runtime by `layout` (0=TND, 1=BSND,
-    // 2=BNSD); dtype and paged/causal are resolved inside the dispatch.
-    // flashDecodeFlag only affects tiling (fa_split), not a FAInfer template arg.
     FwdLaunchArgs fwd_args;
     fwd_args.launchBlockDim = launchBlockDim;
     fwd_args.aclStream = aclStream;
@@ -733,14 +670,11 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.is_local = is_local;
     fwd_args.flashDecodeFlag = flashDecodeFlag;
     fwd_args.has_softcap = has_softcap;
-    fwd_args.layout = is_bnsd_layout ? FaiKenel::inputLayout::BNSD
-                                     : (is_tnd_layout ? FaiKenel::inputLayout::TND : FaiKenel::inputLayout::BSND);
-    fwd_args.kv_seqlen_allocated = kv_seqlen_allocated;
+    fwd_args.layout = is_tnd_layout ? FaiKenel::inputLayout::TND : FaiKenel::inputLayout::BSND;
     fwd_args.sequsedQDevice = seqused_q_.has_value() ? static_cast<uint8_t*>(seqused_q_.value().data_ptr()) : nullptr;
     fwd_args.sequsedKVDevice = seqused_k_.has_value() ? static_cast<uint8_t*>(seqused_k_.value().data_ptr()) : nullptr;
     fwd_args.sinkDevice = sinkDevice;
-    // MLA absorbed decode: latent (nope) q half; nullptr = non-MLA QK dim.
-    fwd_args.qvDevice = has_q_v ? static_cast<uint8_t*>(q_v_.value().data_ptr()) : nullptr;
+    fwd_args.qvDevice = has_q_v ? static_cast<uint8_t*>(qv_view.data_ptr()) : nullptr;
     fwd_args.qDevice = qDevice;
     fwd_args.kDevice = kDevice;
     fwd_args.vDevice = vDevice;
@@ -754,22 +688,17 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.runtimeDevice = runtimeDevice;
-    // Launch the forward kernel through RunOpApiV2, matching the v3 path. The
-    // scheduler-metadata task (GetSchedulerMetadataImpl) is also enqueued via
-    // RunOpApiV2, so both run through the same ordered task queue: the metadata
-    // task establishes the event ordering (current stream waits on the AICPU
-    // stream) before this forward launch runs, preventing the forward kernel
-    // from reading uninitialized tiling on the first call in a fresh process.
-    // seqlenk_gpu_tensor is captured by value to keep it alive for the deferred
-    // task (the lambda outlives the local tensor scope).
+    fwd_args.storage = {GetFwdStrides(q_view), GetFwdStrides(k_view), GetFwdStrides(v_view), GetFwdStrides(qv_view),
+                        is_varlen_q ? static_cast<uint64_t>(q_view.size(0)) : 0ULL,
+                        static_cast<uint32_t>(k_view.dim() == 3 && !paged_KV ? 1U : 0U), 0U};
     fa_profile::RunAiCore(
         "ascendc_fa_infer", fwd_args.aclStream, fwd_args.launchBlockDim,
         {"910/FA4/FAInfer",
-         FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, mask_gpu_tensor, {"page_table", block_table},
+         FA_DFX_IN({"q", q_view}, {"k", k_view}, {"v", v_view}, mask_gpu_tensor, {"page_table", block_table},
                    {"cu_seqlens_q", is_varlen_q ? &seqlenq_gpu_tensor : nullptr, "q_seq"},
                    {is_varlen_kv ? "cu_seqlens_k" : (seqused_k_ ? "seqused_k" : nullptr), seqlenk_gpu_tensor, "kv_seq"},
                    {"seqused_q", seqused_q_}, {"seqused_k", is_varlen_kv ? fa_profile::Tensor(seqused_k_) : nullptr},
-                   {"qv", has_q_v ? fa_profile::Tensor(q_v_) : nullptr}, {"learnable_sink", learnable_sink_hold},
+                   {"qv", has_q_v ? &qv_view : nullptr}, {"learnable_sink", learnable_sink_hold},
                    {"scheduler_metadata", use_explicit_metadata ? fa_profile::Tensor(scheduler_metadata_) : nullptr}),
          FA_DFX_OUT(out, softmaxlse),
          FA_DFX_ATTRS({"causal", is_causal},
@@ -781,8 +710,6 @@ std::vector<at::Tensor> mha_fwd(
             (void)learnable_sink_hold;
             if (fwd_args.layout == FaiKenel::inputLayout::TND) {
                 launch_fwd<FaiKenel::inputLayout::TND>(fwd_args);
-            } else if (fwd_args.layout == FaiKenel::inputLayout::BNSD) {
-                launch_fwd<FaiKenel::inputLayout::BNSD>(fwd_args);
             } else {
                 launch_fwd<FaiKenel::inputLayout::BSND>(fwd_args);
             }
@@ -959,9 +886,13 @@ std::vector<at::Tensor> mha_bwd(
                 "mha_bwd: dq/dk/dv must match q/k/v shapes");
 
     for (const auto& tensor : {q, k, v, out, dout}) {
-        TORCH_CHECK(tensor.stride(-1) == 1, "mha_bwd: input last dimension must be contiguous");
         TORCH_CHECK(tensor.device() == q.device(), "mha_bwd: inputs must share q device");
     }
+    q = PrepareFwdTensor(q);
+    k = PrepareFwdTensor(k);
+    v = PrepareFwdTensor(v);
+    out = PrepareFwdTensor(out);
+    dout = PrepareFwdTensor(dout);
     for (const auto& tensor : {dq, dk, dv}) {
         TORCH_CHECK(tensor.is_contiguous() && tensor.device() == q.device(),
                     "mha_bwd: gradients must be contiguous BSND/TND on q device");
@@ -1091,7 +1022,7 @@ std::vector<at::Tensor> mha_bwd(
     fagInfo.kvHeadNum = nheads_k;
     fagInfo.vHeadDim = v_headdim;
     fagInfo.isDeterministic = deterministic;
-    fagInfo.layout = static_cast<int32_t>(is_varlen_q ? TND : (is_bnsd ? BNSD : BSND));
+    fagInfo.layout = static_cast<int32_t>(is_varlen_q ? TND : BSND);
     at::Tensor seqused_q_cpu_for_tiling;
     at::Tensor seqused_k_cpu_for_tiling;
     if (is_varlen_q) {
@@ -1261,8 +1192,6 @@ std::vector<at::Tensor> mha_bwd(
                             FA_DFX_OUT(dq, dk, dv), [&] {
                                 if (is_varlen_q) {
                                     launch_bwd<TND>(bwd_args);
-                                } else if (is_bnsd) {
-                                    launch_bwd<BNSD>(bwd_args);
                                 } else {
                                     launch_bwd<BSND>(bwd_args);
                                 }

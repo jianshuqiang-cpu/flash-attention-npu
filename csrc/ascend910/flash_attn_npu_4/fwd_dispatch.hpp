@@ -35,8 +35,7 @@ struct FwdLaunchArgs {
     uint32_t launchBlockDim;
     aclrtStream aclStream;
     uint64_t fftsAddr;
-    KernelCommon::FaiKenel::inputLayout layout; // TND / BSND / BNSD (same for Q, K, V)
-    int64_t kv_seqlen_allocated;                // BNSD only: per-head KV plane length; 0 otherwise
+    KernelCommon::FaiKenel::inputLayout layout; // TND / BSND
     bool is_bf16;
     bool paged_KV;
     bool is_causal;
@@ -60,16 +59,12 @@ struct FwdLaunchArgs {
     uint8_t* sequsedKVDevice;
     uint8_t* sinkDevice; // nullptr disables learnable_sink
     uint8_t* qvDevice;
+    FwdStorageParams storage{};
 };
 
-// Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs
-// consume it; both toolchains compile this header (-std=c++17 on the ASC
-// side, C++17/C++20 on the host side), so these pinned offsets turn any
-// header-region layout divergence into a compile error instead of a silent
-// cross-frontend mismatch.
 static_assert(std::is_trivially_copyable<FwdLaunchArgs>::value, "cross-frontend launch ABI");
 static_assert(std::is_standard_layout<FwdLaunchArgs>::value, "cross-frontend launch ABI");
-static_assert(offsetof(FwdLaunchArgs, qDevice) == 48, "cross-frontend launch ABI");
+static_assert(offsetof(FwdLaunchArgs, qDevice) == 40, "cross-frontend launch ABI");
 
 // Per-(dtype, layout) implementation, defined in autogen/fwd_dispatch_<dtype>_<layout>.cpp
 // via fwd_dispatch_impl.hpp. Each TU instantiates one launch_fwd_dtype<DType, kLayout>.

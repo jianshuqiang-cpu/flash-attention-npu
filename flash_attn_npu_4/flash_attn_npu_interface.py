@@ -47,81 +47,6 @@ _LAYOUT_BSND = 1
 _LAYOUT_BNSD = 2
 
 
-def _transposed_bnsd_view(t):
-    """``t.transpose(1, 2)`` if ``t`` is packed BNSD storage seen as a BSND view, else ``None``."""
-    if t is None or t.dim() != 4:
-        return None
-    _, n1, _, n3 = t.shape
-    if t.stride(3) == 1 and t.stride(1) == n3 and t.stride(2) == n1 * n3:
-        return t.transpose(1, 2)
-    return None
-
-
-def _detect_layout(q, k, v, page_table, cu_seqlens_k, qv=None):
-    """Return ``(layout, q, k, v, qv, out_transposed)``: the layout code shared with the
-    C++ host, the operands to hand the kernel, and whether ``out`` must be transposed back
-    to match the shape of the query the caller passed in.
-
-    Only a stride match selects BNSD; otherwise rank-4 operands are read as BSND. Paged and
-    cu-packed (TND) Q/K/V are never BNSD.
-    """
-    if k is not None and v is not None and v.dim() != k.dim():
-        raise RuntimeError(
-            "flash_attn_npu_4: key and value must have the same rank for layout detection"
-        )
-
-    if q.dim() != 4 or k.dim() != 4 or page_table is not None or cu_seqlens_k is not None:
-        return _LAYOUT_BSND, q, k, v, qv, False
-
-    if qv is not None:
-        q_bnsd = _transposed_bnsd_view(q)
-        qv_bnsd = _transposed_bnsd_view(qv)
-        k_bnsd = _transposed_bnsd_view(k)
-        v_bnsd = _transposed_bnsd_view(v)
-        if q_bnsd is not None and qv_bnsd is not None and k_bnsd is not None and v_bnsd is not None:
-            return _LAYOUT_BNSD, q_bnsd, k_bnsd, v_bnsd, qv_bnsd, True
-        return _LAYOUT_BSND, q, k, v, qv, False
-
-    q_bnsd = _transposed_bnsd_view(q)
-    k_bnsd = _transposed_bnsd_view(k)
-    v_bnsd = _transposed_bnsd_view(v)
-    if q_bnsd is not None and k_bnsd is not None and v_bnsd is not None:
-        return _LAYOUT_BNSD, q_bnsd, k_bnsd, v_bnsd, qv, True
-
-    return _LAYOUT_BSND, q, k, v, qv, False
-
-
-def _paged_kv_inner_layout(x):
-    """Return the packed inner layout of a logical [page, token, head, dim] cache."""
-    if x is None or x.dim() != 4:
-        return None
-    page_size, num_heads, head_dim = x.shape[1:]
-    if x.stride(1) == num_heads * head_dim and x.stride(2) == head_dim and x.stride(3) == 1:
-        return "BBND"
-    if x.stride(1) == head_dim and x.stride(2) == page_size * head_dim and x.stride(3) == 1:
-        return "BNBD"
-    return None
-
-
-def _prepare_forward_qkv(q, k, v, page_table):
-    """Match FIA's stride policy before entering the packed FA4 kernel.
-
-    Q and dense K/V are materialized because the kernel uses fixed packed
-    strides. Paged K/V keep their zero-copy path when both caches have the
-    same packed BBND or BNBD inner layout; dimension 0 may still be strided.
-    Unsupported paged inner layouts fall back to contiguous logical BBND.
-    """
-    q = q.contiguous()
-    if page_table is None:
-        return q, k.contiguous(), v.contiguous()
-
-    key_layout = _paged_kv_inner_layout(k)
-    value_layout = _paged_kv_inner_layout(v)
-    if key_layout is not None and key_layout == value_layout:
-        return q, k, v
-    return q, k.contiguous(), v.contiguous()
-
-
 def round_multiple(x, m):
     return (x + m - 1) // m * m
 
@@ -277,8 +202,6 @@ def _flash_attn_forward(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if cu_seqlens_q is not None:
         _validate_varlen_query(q, cu_seqlens_q, max_seqlen_q=max_seqlen_q)
-    q, k, v = _prepare_forward_qkv(q, k, v, page_table)
-    qv = qv.contiguous() if qv is not None else None
     cu_seqlens_q, cu_seqlens_k = [maybe_contiguous(x) for x in (cu_seqlens_q, cu_seqlens_k)]
     seqused_q, seqused_k = [maybe_contiguous(x) for x in (seqused_q, seqused_k)]
     page_table = maybe_contiguous(page_table)
@@ -591,13 +514,7 @@ def _flash_attn_backward_op(
     deterministic: bool,
     original_qk_gt_v: bool = False,
 ) -> torch.Tensor:
-    # Same storage detection as forward; retain logical BSND shapes for host/output.
-    if cu_seqlens_q is not None:
-        layout = _LAYOUT_TND
-    else:
-        layout = _detect_layout(q, k, v, None, cu_seqlens_k)[0]
-
-    dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
+    layout = _LAYOUT_TND if cu_seqlens_q is not None else _LAYOUT_BSND
     _dq, _dk, _dv, softmax_d = flash_attn_npu_4.bwd(
         dout,
         q,
@@ -847,10 +764,7 @@ class FlashAttnFunc(torch.autograd.Function):
         seqlen_k = k.shape[1]
         num_heads_k = k.shape[2]
         head_size_v = v.shape[-1]
-        # get_scheduler_metadata only takes numbers and reads them as BSND, so the
-        # sizes above come from the pre-detection shapes; BNSD only re-views the
-        # same storage.
-        layout, q, k, v, qv, out_transposed = _detect_layout(q, k, v, None, None, qv)
+        layout = _LAYOUT_BSND
         scheduler_metadata = None
         if not disable_scheduler_metadata:
             # Opt-in AICPU scheduler metadata (no D2H/H2D sync). Off by default,

@@ -14,6 +14,7 @@
 #define KERNEL_COMMON
 
 #include "fused_task.h"
+#include "../common/fwd_storage.h"
 #include "tilingdata.h"
 
 namespace KernelCommon {
@@ -63,8 +64,7 @@ enum class MaskType : uint32_t {
 
 enum class inputLayout : uint32_t {
     BSND = 0,
-    TND = 1,
-    BNSD = 2
+    TND = 1
 };
 }; // namespace FaiKenel
 
@@ -84,9 +84,7 @@ struct FAIKernelParams {
     uint64_t blockTableStride;
     GM_ADDR seqUsedQ;
     GM_ADDR seqUsedKv;
-    // BNSD only: the allocated per-batch KV sequence length (k.size(2), i.e. the
-    // per-head plane pitch in elements); 0 for BSND / TND.
-    int64_t kvSeqlenAllocated;
+    FwdStorageParams storage;
     GM_ADDR sink;
     // MLA absorbed decode only: the latent (nope) query. nullptr selects the
     // regular non-MLA QK head dim.
@@ -98,11 +96,11 @@ struct FAIKernelParams {
                                       GM_ADDR actualQseqlen_, GM_ADDR actualKvseqlen_, GM_ADDR o_, GM_ADDR lse_,
                                       GM_ADDR workSpace_, GM_ADDR tiling_, GM_ADDR runtime_, uint64_t blockTableStride_,
                                       GM_ADDR seqUsedQ_ = nullptr, GM_ADDR seqUsedKv_ = nullptr,
-                                      int64_t kvSeqlenAllocated_ = 0, GM_ADDR sink_ = nullptr, GM_ADDR qv_ = nullptr)
+                                      FwdStorageParams storage_ = {}, GM_ADDR sink_ = nullptr, GM_ADDR qv_ = nullptr)
         : q(q_), k(k_), v(v_), mask(mask_), blockTables(blockTables_), actualQseqlen(actualQseqlen_),
           actualKvseqlen(actualKvseqlen_), o(o_), lse(lse_), workSpace(workSpace_), tiling(tiling_), runtime(runtime_),
-          blockTableStride(blockTableStride_), seqUsedQ(seqUsedQ_), seqUsedKv(seqUsedKv_),
-          kvSeqlenAllocated(kvSeqlenAllocated_), sink(sink_), qv(qv_)
+          blockTableStride(blockTableStride_), seqUsedQ(seqUsedQ_), seqUsedKv(seqUsedKv_), storage(storage_),
+          sink(sink_), qv(qv_)
     {}
 };
 

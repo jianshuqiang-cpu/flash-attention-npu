@@ -29,16 +29,12 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
     if constexpr (std::is_same_v<DType, half>) {
         if constexpr (kLayout == KernelCommon::FaiKenel::inputLayout::TND) {
             FWD_SELECT_COMBO(fp16, tnd);
-        } else if constexpr (kLayout == KernelCommon::FaiKenel::inputLayout::BNSD) {
-            FWD_SELECT_COMBO(fp16, bnsd);
         } else {
             FWD_SELECT_COMBO(fp16, bsnd);
         }
     } else {
         if constexpr (kLayout == KernelCommon::FaiKenel::inputLayout::TND) {
             FWD_SELECT_COMBO(bf16, tnd);
-        } else if constexpr (kLayout == KernelCommon::FaiKenel::inputLayout::BNSD) {
-            FWD_SELECT_COMBO(bf16, bnsd);
         } else {
             FWD_SELECT_COMBO(bf16, bsnd);
         }
@@ -47,14 +43,12 @@ void launch_fwd_impl(const FwdLaunchArgs& a)
 
 // Each autogen TU ends with the explicit instantiation definition of its own
 // (dtype, layout) pair. Declaring every pair extern here keeps
-// launch_fwd_dispatch() below from instantiating all six of them in every TU
+// launch_fwd_dispatch() below from instantiating all four of them in every TU
 // that includes this header, which would undo the per-TU split.
 extern template void launch_fwd_impl<bfloat16_t, KernelCommon::FaiKenel::inputLayout::BSND>(const FwdLaunchArgs& a);
 extern template void launch_fwd_impl<bfloat16_t, KernelCommon::FaiKenel::inputLayout::TND>(const FwdLaunchArgs& a);
-extern template void launch_fwd_impl<bfloat16_t, KernelCommon::FaiKenel::inputLayout::BNSD>(const FwdLaunchArgs& a);
 extern template void launch_fwd_impl<half, KernelCommon::FaiKenel::inputLayout::BSND>(const FwdLaunchArgs& a);
 extern template void launch_fwd_impl<half, KernelCommon::FaiKenel::inputLayout::TND>(const FwdLaunchArgs& a);
-extern template void launch_fwd_impl<half, KernelCommon::FaiKenel::inputLayout::BNSD>(const FwdLaunchArgs& a);
 
 // Dtype/layout-agnostic host entry (declared in fwd_dispatch.hpp): the
 // is_bf16 x layout selection happens here, device-side, so host TUs never
@@ -65,16 +59,12 @@ extern template void launch_fwd_impl<half, KernelCommon::FaiKenel::inputLayout::
     if (a.is_bf16) {
         if (a.layout == KernelCommon::FaiKenel::inputLayout::TND) {
             launch_fwd_impl<bfloat16_t, KernelCommon::FaiKenel::inputLayout::TND>(a);
-        } else if (a.layout == KernelCommon::FaiKenel::inputLayout::BNSD) {
-            launch_fwd_impl<bfloat16_t, KernelCommon::FaiKenel::inputLayout::BNSD>(a);
         } else {
             launch_fwd_impl<bfloat16_t, KernelCommon::FaiKenel::inputLayout::BSND>(a);
         }
     } else {
         if (a.layout == KernelCommon::FaiKenel::inputLayout::TND) {
             launch_fwd_impl<half, KernelCommon::FaiKenel::inputLayout::TND>(a);
-        } else if (a.layout == KernelCommon::FaiKenel::inputLayout::BNSD) {
-            launch_fwd_impl<half, KernelCommon::FaiKenel::inputLayout::BNSD>(a);
         } else {
             launch_fwd_impl<half, KernelCommon::FaiKenel::inputLayout::BSND>(a);
         }

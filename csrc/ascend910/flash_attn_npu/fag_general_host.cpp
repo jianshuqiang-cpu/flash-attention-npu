@@ -266,14 +266,22 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
     uint64_t fftsAddr{0};
     uint32_t fftsLen{0};
     rtGetC2cCtrlAddr(&fftsAddr, &fftsLen);
-    auto qDevice = static_cast<uint8_t*>(const_cast<void*>(q.storage().data()));
-    auto kDevice = static_cast<uint8_t*>(const_cast<void*>(k.storage().data()));
-    auto vDevice = static_cast<uint8_t*>(const_cast<void*>(v.storage().data()));
-    auto outDevice = static_cast<uint8_t*>(const_cast<void*>(out.storage().data()));
-    auto dOutDevice = static_cast<uint8_t*>(const_cast<void*>(dout.storage().data()));
+    at::Tensor q_c = q.is_contiguous() ? q : q.contiguous();
+    at::Tensor k_c = k.is_contiguous() ? k : k.contiguous();
+    at::Tensor v_c = v.is_contiguous() ? v : v.contiguous();
+    at::Tensor out_c = out.is_contiguous() ? out : out.contiguous();
+    at::Tensor dout_c = dout.is_contiguous() ? dout : dout.contiguous();
+    at::Tensor dq_c = dq.is_contiguous() ? dq : at::empty(dq.sizes(), dq.options());
+    at::Tensor dk_c = dk.is_contiguous() ? dk : at::empty(dk.sizes(), dk.options());
+    at::Tensor dv_c = dv.is_contiguous() ? dv : at::empty(dv.sizes(), dv.options());
+    auto qDevice = static_cast<uint8_t*>(const_cast<void*>(q_c.data_ptr()));
+    auto kDevice = static_cast<uint8_t*>(const_cast<void*>(k_c.data_ptr()));
+    auto vDevice = static_cast<uint8_t*>(const_cast<void*>(v_c.data_ptr()));
+    auto outDevice = static_cast<uint8_t*>(const_cast<void*>(out_c.data_ptr()));
+    auto dOutDevice = static_cast<uint8_t*>(const_cast<void*>(dout_c.data_ptr()));
     uint8_t* attenMaskDevice = nullptr;
     if (mask_gpu_tensor.defined()) {
-        attenMaskDevice = static_cast<uint8_t*>(const_cast<void*>(mask_gpu_tensor.storage().data()));
+        attenMaskDevice = static_cast<uint8_t*>(const_cast<void*>(mask_gpu_tensor.data_ptr()));
     }
 
     at::Tensor softmax_lse_kernel = softmax_lse;
@@ -293,13 +301,13 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
             softmax_lse_kernel = softmax_lse.contiguous();
         }
     }
-    auto softMaxLseDevice = static_cast<uint8_t*>(const_cast<void*>(softmax_lse_kernel.storage().data()));
+    auto softMaxLseDevice = static_cast<uint8_t*>(const_cast<void*>(softmax_lse_kernel.data_ptr()));
 
-    auto workspaceDevice = static_cast<uint8_t*>(const_cast<void*>(workspace_tensor.storage().data()));
-    auto tilingDevice = static_cast<uint8_t*>(const_cast<void*>(tiling_gpu_tensor.storage().data()));
-    auto dqDevice = static_cast<uint8_t*>(const_cast<void*>(dq.storage().data()));
-    auto dkDevice = static_cast<uint8_t*>(const_cast<void*>(dk.storage().data()));
-    auto dvDevice = static_cast<uint8_t*>(const_cast<void*>(dv.storage().data()));
+    auto workspaceDevice = static_cast<uint8_t*>(const_cast<void*>(workspace_tensor.data_ptr()));
+    auto tilingDevice = static_cast<uint8_t*>(const_cast<void*>(tiling_gpu_tensor.data_ptr()));
+    auto dqDevice = static_cast<uint8_t*>(const_cast<void*>(dq_c.data_ptr()));
+    auto dkDevice = static_cast<uint8_t*>(const_cast<void*>(dk_c.data_ptr()));
+    auto dvDevice = static_cast<uint8_t*>(const_cast<void*>(dv_c.data_ptr()));
 
     uint8_t* cuSeqQlenDevice = nullptr;
     uint8_t* cuSeqKvlenDevice = nullptr;
@@ -365,15 +373,25 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
     gen_args.tilingDevice = tilingDevice;
 
     fa_profile::RunDispatch(aclStream, blockDim,
-                            FA_DFX_IN(dout, q, k, v, out, mask_gpu_tensor, softmax_lse, seqlenq_gpu_tensor,
-                                      seqlenk_gpu_tensor, drop_mask_npu_tensor, alibi_slopes),
-                            FA_DFX_OUT(dq, dk, dv), [&] {
+                            FA_DFX_IN(dout_c, q_c, k_c, v_c, out_c, mask_gpu_tensor, softmax_lse_kernel,
+                                      seqlenq_gpu_tensor, seqlenk_gpu_tensor, drop_mask_npu_tensor, alibi_slopes),
+                            FA_DFX_OUT(dq_c, dk_c, dv_c), [&] {
                                 if (is_varlen_q) {
                                     launch_fag_general_dispatch<TND>(is_bf16, gen_args);
                                 } else {
                                     launch_fag_general_dispatch<BSND>(is_bf16, gen_args);
                                 }
                             });
+
+    if (!dq.is_contiguous()) {
+        dq.copy_(dq_c);
+    }
+    if (!dk.is_contiguous()) {
+        dk.copy_(dk_c);
+    }
+    if (!dv.is_contiguous()) {
+        dv.copy_(dv_c);
+    }
 
     auto opts = q.options();
     auto softmax_d = torch::empty({batch_size, nheads, max_seqlen_q}, opts.dtype(at::kFloat));

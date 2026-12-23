@@ -89,6 +89,11 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         pingPongState = state;
     }
 
+    __aicore__ inline void SetPageStride(uint64_t stride)
+    {
+        pageStride = stride;
+    }
+
     template <class Resource>
     __aicore__ inline void init(Resource& resource, uint32_t nDyn, uint32_t kDyn, uint32_t KVStackLen = 512,
                                 uint32_t l1BufAddrStart = 0)
@@ -118,17 +123,18 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         actualShape[COORD_DIM2] = nowLen;
     }
 
-    __aicore__ inline void getKVOffset(uint32_t& kOffset, uint32_t nIdx, uint32_t& strideKV)
+    __aicore__ inline void getKVOffset(uint64_t& kOffset, uint32_t nIdx, uint32_t& strideKV)
     {
-        kOffset = nIdx * maxKVStackLen * strideKV;
+        kOffset = static_cast<uint64_t>(nIdx) * maxKVStackLen * strideKV;
     }
 
-    __aicore__ inline void getKVOffset(AscendC::GlobalTensor<int32_t>& gBlockTable, uint32_t& kOffset,
+    __aicore__ inline void getKVOffset(AscendC::GlobalTensor<int32_t>& gBlockTable, uint64_t& kOffset,
                                        uint32_t blockStartOffset, uint32_t nowNIdx, uint32_t& strideKV,
                                        uint32_t& blockSize)
     {
+        (void)blockSize;
         uint32_t blockTableId = gBlockTable.GetValue(nowNIdx);
-        kOffset = blockTableId * blockSize * strideKV + blockStartOffset * strideKV;
+        kOffset = static_cast<uint64_t>(blockTableId) * pageStride + static_cast<uint64_t>(blockStartOffset) * strideKV;
     }
 
     __aicore__ inline void setBlockParam(uint32_t stackSeqTile, uint32_t& blockStart, uint32_t& blockEnd,
@@ -183,7 +189,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         uint32_t embed = actualOriShape[COORD_DIM1];
         uint32_t stackSeqTile = actualOriShape[COORD_DIM2];
         GemmCoord actualShape{rowNum, embed, 0};
-        uint32_t gBOffset = 0;
+        uint64_t gBOffset = 0;
 
         LayoutBInL1 layoutBInL1 = LayoutBInL1::template MakeLayout<ElementB>(stackSeqTile, embed);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID4);
@@ -316,11 +322,11 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                     const uint32_t pageIdx = appendCacheTableBase + segRow / appendCachePageSize;
                     const uint32_t pageOff = segRow % appendCachePageSize;
                     const uint32_t segLen = AscendC::Std::min(stackSeqTile - segSrc, appendCachePageSize - pageOff);
-                    const uint32_t pageBase =
-                        static_cast<uint32_t>(appendGCacheTable.GetValue(pageIdx)) * appendCachePageSize;
+                    const uint32_t pageId = static_cast<uint32_t>(appendGCacheTable.GetValue(pageIdx));
                     AscendC::DataCopyParams ndStoreParams(segLen, embed / BLOCK_SIZE, 0,
                                                           strideKV / BLOCK_SIZE - embed / BLOCK_SIZE);
-                    AscendC::DataCopy(appendGBCache[(uint64_t)(pageBase + pageOff) * strideKV],
+                    AscendC::DataCopy(appendGBCache[static_cast<uint64_t>(pageId) * pageStride +
+                                                    static_cast<uint64_t>(pageOff) * strideKV],
                                       l1BTensor[segSrc * embed], ndStoreParams);
                     segSrc += segLen;
                 }
@@ -359,6 +365,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
     AscendC::GlobalTensor<int32_t> appendGCacheTable;
     uint32_t appendCachePageSize = 0;
     uint32_t appendCacheTableBase = 0;
+    uint64_t pageStride = 0;
 
     uint32_t blockStartOffset = 0;
     uint32_t maxKVStackLen = 0;

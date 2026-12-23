@@ -43,7 +43,6 @@ DTYPE_MAP = {
 FWD_LAYOUTS = [
     ("bsnd", "BSND"),
     ("tnd", "TND"),
-    ("bnsd", "BNSD"),
 ]
 
 # layout key -> (layout key, display name, fag layout enum token from fag_layout.hpp)

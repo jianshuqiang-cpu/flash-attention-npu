@@ -508,7 +508,6 @@ inline std::vector<at::Tensor> TreeForward910(
     fwd_args.is_local = is_local;
     fwd_args.has_softcap = has_softcap;
     fwd_args.layout = FaiKenel::inputLayout::TND;
-    fwd_args.kv_seqlen_allocated = kv_seqlen_allocated;
     fwd_args.sequsedQDevice = seqused_q_.has_value() ? static_cast<uint8_t*>(seqused_q_.value().data_ptr()) : nullptr;
     fwd_args.sequsedKVDevice = seqused_k_.has_value() ? static_cast<uint8_t*>(seqused_k_.value().data_ptr()) : nullptr;
     fwd_args.qvDevice = has_q_v ? static_cast<uint8_t*>(q_v_.value().data_ptr()) : nullptr;
@@ -528,13 +527,9 @@ inline std::vector<at::Tensor> TreeForward910(
         reinterpret_cast<uint64_t>(tilingDevice),
         has_softcap ? 2.0f * softmax_scale / softcap : softmax_scale,
         softcap,
-        paged_KV ? static_cast<uint64_t>(k.stride(0)) : 0U,
-        paged_KV ? static_cast<uint64_t>(v.stride(0)) : 0U,
-        paged_KV ? static_cast<uint64_t>(k.stride(1)) : 0U,
-        paged_KV ? static_cast<uint64_t>(v.stride(1)) : 0U,
-        paged_KV ? static_cast<uint64_t>(k.stride(2)) : 0U,
-        paged_KV ? static_cast<uint64_t>(v.stride(2)) : 0U,
-        is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0U,
+        {GetFwdStrides(q), GetFwdStrides(k), GetFwdStrides(v), has_q_v ? GetFwdStrides(q_v_.value()) : FwdTensorStrides{0, 0, 0},
+         is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0ULL,
+         static_cast<uint32_t>(is_varlen_kv && !paged_KV ? 1U : 0U), 0U},
     };
     tree.widthCheck.Bind(out, softmaxlse);
     fa_profile::RunAiCore(

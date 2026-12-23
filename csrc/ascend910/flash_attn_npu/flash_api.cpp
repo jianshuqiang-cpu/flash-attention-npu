@@ -42,6 +42,7 @@
 #include "fa_split.h"
 #include "fwd_dispatch.hpp"
 #include "varlen_bwd_dispatch.hpp"
+#include "../common/fwd_tensor_view.hpp"
 #include <ATen/PythonTorchFunctionTLS.h>
 #include <c10/core/impl/TorchDispatchModeTLS.h>
 #include <torch/csrc/autograd/custom_function.h>
@@ -379,57 +380,50 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     if (alibi_slopes_.has_value()) {
         alibi_slopes = alibi_slopes_.value();
     }
-    if (out_.has_value()) {
-        out = out_.value();
-    } else if (layout == 2) {
-        // BNSD (B,H,S,D) input: the kernel reads BNSD but writes contiguous BSND, so
-        // allocate the output as (B, S, H, dv) instead of empty_like(q) == (B,H,S,D).
-        out = torch::empty({q.size(0), q.size(2), q.size(1), vcache.size(-1)}, q.options());
-    } else {
-        out = torch::empty_like(q);
-    }
-    // Layout code shared with Python: 0 = TND, 1 = BSND, 2 = BNSD. Distinct from the
-    // kernel inputLayout enum values, so map explicitly instead of static_cast.
+    // Layout code shared with Python: 0 = TND, 1 = BSND, 2 = BNSD (legacy).
     TORCH_CHECK(layout >= 0 && layout <= 2, "fwd_kvcache: layout must be 0 (TND), 1 (BSND) or 2 (BNSD), got ", layout);
     TORCH_CHECK(layout != 0, "fwd_kvcache: only BSND (1) and BNSD (2) layouts are supported; TND is not");
-    const bool is_bnsd = (layout == 2);
+    const bool appendKV = k_.has_value();
 
     TORCH_CHECK(q.dim() == 4, "fwd_kvcache: q must be 4-dimensional (BSND or BNSD)");
-    const auto sizes = q.sizes();
+    TORCH_CHECK(kcache.dim() == 4 && vcache.dim() == 4, "fwd_kvcache: kcache/vcache must be 4-dimensional");
+    at::Tensor q_view = q;
+    at::Tensor kcache_view = kcache;
+    at::Tensor vcache_view = vcache;
+    PrepareFwdViews(layout, /*packedQ=*/false, /*packedK=*/false, paged_KV, appendKV, q_view, kcache_view, vcache_view);
+
+    const auto sizes = q_view.sizes();
     const int batch_size = static_cast<int>(sizes[0]);
-    int seqlen_q = is_bnsd ? static_cast<int>(sizes[2]) : static_cast<int>(sizes[1]);
-    int num_heads = is_bnsd ? static_cast<int>(sizes[1]) : static_cast<int>(sizes[2]);
+    int seqlen_q = static_cast<int>(sizes[1]);
+    int num_heads = static_cast<int>(sizes[2]);
     const int head_size_og = static_cast<int>(sizes[3]);
     const int max_num_blocks_per_seq = !paged_KV ? 0 : block_table.size(1);
-    const int num_blocks = !paged_KV ? 0 : kcache.size(0);
-    const int page_block_size = !paged_KV ? 128 : kcache.size(1);
-    const int num_heads_k = is_bnsd ? static_cast<int>(kcache.size(1)) : static_cast<int>(kcache.size(2));
-    // Dense cache storage advances by its capacity, independently of each batch's
-    // effective length. Also supplies the KV head-plane width for BNSD.
-    const int64_t kv_seqlen_allocated = paged_KV ? 0 : static_cast<int64_t>(kcache.size(is_bnsd ? 2 : 1));
+    const int num_blocks = !paged_KV ? 0 : kcache_view.size(0);
+    const int page_block_size = !paged_KV ? 128 : kcache_view.size(1);
+    const int num_heads_k = static_cast<int>(kcache_view.size(2));
+
+    if (out_.has_value()) {
+        out = out_.value();
+    } else {
+        out = torch::empty({batch_size, seqlen_q, num_heads, static_cast<int>(vcache_view.size(3))}, q_view.options());
+    }
 
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size_og >= 1 && head_size_og <= 256, "FlashAttention only supports head dimension in [1, 256]");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
-
-    if (is_bnsd) {
-        TORCH_CHECK(!paged_KV, "fwd_kvcache: BNSD layout does not support a block table (paged KV cache)");
-        TORCH_CHECK(kcache.dim() == 4 && vcache.dim() == 4, "fwd_kvcache: BNSD layout requires rank-4 kcache/vcache");
-        TORCH_CHECK(kcache.size(0) == batch_size && vcache.size(0) == batch_size,
-                    "fwd_kvcache: BNSD kcache/vcache batch dim must match q");
-        TORCH_CHECK(kcache.size(1) == num_heads_k && vcache.size(1) == num_heads_k,
-                    "fwd_kvcache: BNSD kcache/vcache head dim must match");
-        TORCH_CHECK(kcache.size(2) == kv_seqlen_allocated && vcache.size(2) == kv_seqlen_allocated,
-                    "fwd_kvcache: BNSD kcache/vcache seqlen dim must match");
-        TORCH_CHECK(kcache.size(3) == head_size_og && vcache.size(3) == head_size_og,
-                    "fwd_kvcache: BNSD kcache/vcache head size must match q");
+    TORCH_CHECK(kcache_view.size(2) == num_heads_k && vcache_view.size(2) == num_heads_k,
+                "fwd_kvcache: kcache/vcache head dim must match");
+    TORCH_CHECK(kcache_view.size(1) == vcache_view.size(1), "fwd_kvcache: kcache/vcache seqlen/page dim must match");
+    TORCH_CHECK(kcache_view.size(3) == head_size_og && vcache_view.size(3) == head_size_og,
+                "fwd_kvcache: kcache/vcache head size must match q");
+    if (!paged_KV) {
+        TORCH_CHECK(kcache_view.size(0) == batch_size && vcache_view.size(0) == batch_size,
+                    "fwd_kvcache: dense kcache/vcache batch dim must match q");
     }
 
-    const bool appendKV = k_.has_value();
-    TORCH_CHECK(!(appendKV && is_bnsd), "fwd_kvcache: BNSD layout does not support append-KV (k/v)");
     if (!seqlens_k_.has_value()) {
-        int64_t seqlen_k_val = is_bnsd ? static_cast<int64_t>(kcache.size(2)) : static_cast<int64_t>(kcache.size(1));
-        seqlens_k = at::full({batch_size}, seqlen_k_val, at::dtype(torch::kInt32).device(kcache.device()));
+        int64_t seqlen_k_val = static_cast<int64_t>(kcache_view.size(1));
+        seqlens_k = at::full({batch_size}, seqlen_k_val, at::dtype(torch::kInt32).device(kcache_view.device()));
     }
     int64_t kvCacheSeqlen = 0;
     int64_t kvNewSeqlen = 0;
@@ -455,7 +449,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
         // TODO: check if headdim padding enough?
         TORCH_CHECK(head_size_og % 16 == 0, "append-KV requires head dim to be a multiple of 16");
         // Per-batch cache capacity: paged = page-table row length, else the padded cache S dim.
-        kvCacheSeqlen = paged_KV ? static_cast<int64_t>(max_num_blocks_per_seq) * page_block_size : kcache.size(1);
+        kvCacheSeqlen = paged_KV ? static_cast<int64_t>(max_num_blocks_per_seq) * page_block_size : kcache_view.size(1);
         kvNewSeqlen = k_new.size(1);
         at::Tensor seqlens_k_cpu_check = seqlens_k.to(at::Device(at::kCPU));
         const int32_t* sl_check = static_cast<const int32_t*>(seqlens_k_cpu_check.data_ptr());
@@ -677,9 +671,9 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     uint64_t fftsAddr{0};
     uint32_t fftsLen{0};
     rtError_t error = rtGetC2cCtrlAddr(&fftsAddr, &fftsLen);
-    auto qDevice = static_cast<uint8_t*>(q.data_ptr());
-    auto kDevice = static_cast<uint8_t*>(kcache.data_ptr());
-    auto vDevice = static_cast<uint8_t*>(vcache.data_ptr());
+    auto qDevice = static_cast<uint8_t*>(q_view.data_ptr());
+    auto kDevice = static_cast<uint8_t*>(kcache_view.data_ptr());
+    auto vDevice = static_cast<uint8_t*>(vcache_view.data_ptr());
     uint8_t* blockTableDevice = nullptr;
     if (paged_KV) {
         blockTableDevice = static_cast<uint8_t*>(block_table.data_ptr());
@@ -689,9 +683,6 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     auto kvSeqDevice = static_cast<uint8_t*>(seqlens_k.data_ptr());
     auto workspaceDevice = static_cast<uint8_t*>(workspace_tensor.data_ptr());
     auto softmaxLseDevice = static_cast<uint8_t*>(softmaxlse.data_ptr());
-    // Forward kernel launches live in autogen/fwd_dispatch_<dtype>_<layout>.cpp; the
-    // runtime entry picks the layout from fwd_args.layout. Flash-decode is a runtime
-    // tiling flag read by the kernel.
     FwdLaunchArgs fwd_args;
     fwd_args.blockDim = launchBlockDim;
     fwd_args.aclStream = aclStream;
@@ -702,8 +693,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     fwd_args.is_local = is_local;
     fwd_args.flashDecodeFlag = flashDecodeFlag;
     fwd_args.has_softcap = has_softcap;
-    fwd_args.layout = is_bnsd ? FaiKenel::inputLayout::BNSD : FaiKenel::inputLayout::BSND;
-    fwd_args.kv_seqlen_allocated = kv_seqlen_allocated;
+    fwd_args.layout = FaiKenel::inputLayout::BSND;
     fwd_args.qDevice = qDevice;
     fwd_args.kDevice = kDevice;
     fwd_args.vDevice = vDevice;
@@ -718,6 +708,8 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
+    fwd_args.storage = {GetFwdStrides(q_view), GetFwdStrides(kcache_view), GetFwdStrides(vcache_view), {0, 0, 0},
+                        0ULL, 0U, 0U};
     fa_profile::RunAiCore("ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
                           {"910/FA2/fwd_kvcache",
                            FA_DFX_IN({"q", q}, {"k_cache", kcache}, {"v_cache", vcache}, mask_gpu_tensor,
@@ -756,35 +748,28 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     TORCH_CHECK(softcap >= 0.0f, "softcap must be non-negative (0.0 disables softcap)");
     TORCH_CHECK(p_dropout >= 0.0f && p_dropout < 1.0f, "p_dropout must be in [0.0, 1.0)");
 
-    // block unsupported params
-    TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
-    TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
-    TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
-
-    // Layout code shared with Python: 0 = TND, 1 = BSND, 2 = BNSD. Distinct from the
-    // kernel inputLayout enum values, so map explicitly instead of static_cast.
+    // Layout code shared with Python: 0 = TND, 1 = BSND, 2 = BNSD (legacy).
     TORCH_CHECK(layout >= 0 && layout <= 2, "fwd: layout must be 0 (TND), 1 (BSND) or 2 (BNSD), got ", layout);
     TORCH_CHECK(layout != 0, "fwd: only BSND (1) and BNSD (2) layouts are supported; use varlen_fwd for TND");
-    const bool is_bnsd = (layout == 2);
 
-    TORCH_CHECK(q.dim() == 4, "fwd: q must be 4-dimensional (BSND or BNSD)");
-    if (is_bnsd) {
-        TORCH_CHECK(k.dim() == 4 && v.dim() == 4, "fwd: BNSD layout requires rank-4 k/v");
-    }
-    const auto sizes = q.sizes();
+    TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, "fwd: q/k/v must be 4-dimensional (BSND or BNSD)");
+    at::Tensor q_view = q;
+    at::Tensor k_view = k;
+    at::Tensor v_view = v;
+    PrepareFwdViews(layout, /*packedQ=*/false, /*packedK=*/false, /*paged=*/false, /*appendKV=*/false, q_view, k_view,
+                    v_view);
+
+    const auto sizes = q_view.sizes();
     const int batch_size = static_cast<int>(sizes[0]);
-    int seqlen_q = is_bnsd ? static_cast<int>(sizes[2]) : static_cast<int>(sizes[1]);
-    int num_heads = is_bnsd ? static_cast<int>(sizes[1]) : static_cast<int>(sizes[2]);
+    int seqlen_q = static_cast<int>(sizes[1]);
+    int num_heads = static_cast<int>(sizes[2]);
     const int head_size = static_cast<int>(sizes[3]);
-    const int seqlen_k = is_bnsd ? static_cast<int>(k.size(2)) : static_cast<int>(k.size(1));
-    const int num_heads_k = is_bnsd ? static_cast<int>(k.size(1)) : static_cast<int>(k.size(2));
-    const int64_t kv_seqlen_allocated = is_bnsd ? static_cast<int64_t>(k.size(2)) : 0;
-    if (is_bnsd) {
-        TORCH_CHECK(k.size(0) == batch_size && v.size(0) == batch_size, "fwd: BNSD k/v batch dim must match q");
-        TORCH_CHECK(k.size(1) == num_heads_k && v.size(1) == num_heads_k, "fwd: BNSD k/v head dim must match");
-        TORCH_CHECK(k.size(2) == seqlen_k && v.size(2) == seqlen_k, "fwd: BNSD k/v seqlen dim must match");
-        TORCH_CHECK(k.size(3) == head_size && v.size(3) == head_size, "fwd: BNSD k/v head size must match q");
-    }
+    const int seqlen_k = static_cast<int>(k_view.size(1));
+    const int num_heads_k = static_cast<int>(k_view.size(2));
+    TORCH_CHECK(k_view.size(0) == batch_size && v_view.size(0) == batch_size, "fwd: k/v batch dim must match q");
+    TORCH_CHECK(k_view.size(2) == num_heads_k && v_view.size(2) == num_heads_k, "fwd: k/v head dim must match");
+    TORCH_CHECK(k_view.size(1) == seqlen_k && v_view.size(1) == seqlen_k, "fwd: k/v seqlen dim must match");
+    TORCH_CHECK(k_view.size(3) == head_size && v_view.size(3) == head_size, "fwd: k/v head size must match q");
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size >= 1 && head_size <= 256, "FlashAttention only supports head dimension in [1, 256]");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
@@ -792,12 +777,9 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     bool is_local = false;
     NormalizeAttentionWindow(is_causal, seqlen_q, seqlen_k, window_size_left, window_size_right, is_causal, is_local);
 
-    // init output tensors
-    // BNSD (B,H,S,D) input: the kernel writes contiguous BSND, so allocate (B, S, H, dv).
     at::Tensor out = (out_.has_value())
                          ? out_.value()
-                         : (is_bnsd ? torch::empty({batch_size, seqlen_q, num_heads, head_size}, q.options())
-                                    : torch::empty_like(q));
+                         : torch::empty({batch_size, seqlen_q, num_heads, head_size}, q_view.options());
     auto opts = q.options().device(at::kPrivateUse1);
     auto p = torch::empty({0}, opts);
     if (return_softmax) {
@@ -962,9 +944,9 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     }
 
     // device ptrs
-    auto qDevice = static_cast<uint8_t*>(const_cast<void*>(q.data_ptr()));
-    auto kDevice = static_cast<uint8_t*>(const_cast<void*>(k.data_ptr()));
-    auto vDevice = static_cast<uint8_t*>(const_cast<void*>(v.data_ptr()));
+    auto qDevice = static_cast<uint8_t*>(const_cast<void*>(q_view.data_ptr()));
+    auto kDevice = static_cast<uint8_t*>(const_cast<void*>(k_view.data_ptr()));
+    auto vDevice = static_cast<uint8_t*>(const_cast<void*>(v_view.data_ptr()));
     uint8_t* qSeqDevice = nullptr;
     uint8_t* kvSeqDevice = nullptr;
     auto workspaceDevice = static_cast<uint8_t*>(const_cast<void*>(workspace_tensor.data_ptr()));
@@ -985,8 +967,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     fwd_args.has_softcap = has_softcap;
     fwd_args.return_softmax = return_softmax;
     fwd_args.has_dropout = has_dropout;
-    fwd_args.layout = is_bnsd ? FaiKenel::inputLayout::BNSD : FaiKenel::inputLayout::BSND;
-    fwd_args.kv_seqlen_allocated = kv_seqlen_allocated;
+    fwd_args.layout = FaiKenel::inputLayout::BSND;
     fwd_args.qDevice = qDevice;
     fwd_args.kDevice = kDevice;
     fwd_args.vDevice = vDevice;
@@ -1001,6 +982,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
+    fwd_args.storage = {GetFwdStrides(q_view), GetFwdStrides(k_view), GetFwdStrides(v_view), {0, 0, 0}, 0ULL, 0U, 0U};
     fa_profile::RunAiCore("ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
                           {"910/FA2/fwd",
                            FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, mask_gpu_tensor, {"alibi_slopes", alibi_slopes_},
@@ -1060,9 +1042,11 @@ std::vector<at::Tensor> mha_varlen_fwd(
     TORCH_CHECK(softcap >= 0.0f, "softcap must be non-negative (0.0 disables softcap)");
     TORCH_CHECK(k.dtype() == q.dtype(), "query and key must have the same dtype");
     TORCH_CHECK(v.dtype() == q.dtype(), "query and value must have the same dtype");
-    TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
-    TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
-    TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
+    at::Tensor q_view = q;
+    at::Tensor k_view = k;
+    at::Tensor v_view = v;
+    PrepareFwdViews(static_cast<int64_t>(FwdLayout::TND), /*packedQ=*/true, /*packedK=*/!paged_KV, paged_KV,
+                    /*appendKV=*/false, q_view, k_view, v_view);
 
     // 可选输入，当前均不支持
     at::Tensor seqlens_k, leftpad_k, alibi_slopes, block_table;
@@ -1117,7 +1101,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
     NormalizeAttentionWindow(is_causal, max_seqlen_q, max_seqlen_k, window_size_left, window_size_right, is_causal,
                              is_local);
 
-    at::Tensor out = (out_.has_value()) ? out_.value() : torch::empty_like(q);
+    at::Tensor out = (out_.has_value()) ? out_.value() : torch::empty({T, num_heads, head_size_og}, q_view.options());
     auto opts = q.options().device(at::kPrivateUse1);
     auto p = torch::empty({0}, opts);
     if (return_softmax) {
@@ -1329,9 +1313,9 @@ std::vector<at::Tensor> mha_varlen_fwd(
     uint64_t fftsAddr{0};
     uint32_t fftsLen{0};
     rtError_t error = rtGetC2cCtrlAddr(&fftsAddr, &fftsLen);
-    auto qDevice = static_cast<uint8_t*>(const_cast<void*>(q.data_ptr()));
-    auto kDevice = static_cast<uint8_t*>(const_cast<void*>(k.data_ptr()));
-    auto vDevice = static_cast<uint8_t*>(const_cast<void*>(v.data_ptr()));
+    auto qDevice = static_cast<uint8_t*>(const_cast<void*>(q_view.data_ptr()));
+    auto kDevice = static_cast<uint8_t*>(const_cast<void*>(k_view.data_ptr()));
+    auto vDevice = static_cast<uint8_t*>(const_cast<void*>(v_view.data_ptr()));
 
     uint8_t* blockTableDevice = nullptr;
     if (paged_KV) {
@@ -1373,6 +1357,8 @@ std::vector<at::Tensor> mha_varlen_fwd(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
+    fwd_args.storage = {GetFwdStrides(q_view), GetFwdStrides(k_view), GetFwdStrides(v_view), {0, 0, 0},
+                        static_cast<uint64_t>(T), static_cast<uint32_t>(!paged_KV ? 1U : 0U), 0U};
     fa_profile::RunAiCore(
         "ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
         {"910/FA2/varlen_fwd",
@@ -1434,7 +1420,7 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
             at_npu::native::get_npu_format(input) == ACL_FORMAT_ND) {
             return at::empty(input.sizes(), input.options());
         }
-        return torch::empty_like(input);
+        return torch::empty(input.sizes(), input.options());
     };
 
     if (dq_.has_value()) {
@@ -1819,15 +1805,6 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
 // A rank-4, non-contiguous tensor whose strides match a contiguous BNSD tensor viewed as
 // BSND (stride(3)==1, stride(1)==D, stride(2)==H*D) is a BNSD transposed view. The
 // backward path only implements BSND, so these must be rejected explicitly.
-static bool IsBnsdTransposedView(const at::Tensor& t)
-{
-    if (t.dim() != 4 || t.is_contiguous()) {
-        return false;
-    }
-    const auto s = t.sizes();
-    return t.stride(3) == 1 && t.stride(1) == s[3] && t.stride(2) == s[1] * s[3];
-}
-
 std::vector<at::Tensor>
 mha_bwd(const at::Tensor& dout,                   // batch_size x seqlen_q x num_heads, x multiple_of(head_size_og, 8)
         const at::Tensor& q,                      // batch_size x seqlen_q x num_heads x head_size
@@ -1848,17 +1825,17 @@ mha_bwd(const at::Tensor& dout,                   // batch_size x seqlen_q x num
     if (dq_.has_value()) {
         dq = dq_.value();
     } else {
-        dq = torch::empty_like(q);
+        dq = torch::empty(q.sizes(), q.options());
     }
     if (dk_.has_value()) {
         dk = dk_.value();
     } else {
-        dk = torch::empty_like(k);
+        dk = torch::empty(k.sizes(), k.options());
     }
     if (dv_.has_value()) {
         dv = dv_.value();
     } else {
-        dv = torch::empty_like(v);
+        dv = torch::empty(v.sizes(), v.options());
     }
 
     auto qsizes = q.sizes();
@@ -1868,9 +1845,6 @@ mha_bwd(const at::Tensor& dout,                   // batch_size x seqlen_q x num
     auto out_sizes = out.sizes();
     TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4 && dout.dim() == 4 && out.dim() == 4,
                 "mha_bwd: q/k/v/dout/out must be 4-D (BSND)");
-    TORCH_CHECK(!IsBnsdTransposedView(q) && !IsBnsdTransposedView(k) && !IsBnsdTransposedView(v) &&
-                    !IsBnsdTransposedView(out),
-                "mha_bwd: BNSD layout is not supported for backward (forward-only); pass BSND operands");
     TORCH_CHECK(dout_sizes == out_sizes, "mha_bwd: out and dout must have the same shape");
     TORCH_CHECK(dq.sizes() == qsizes && dk.sizes() == ksizes && dv.sizes() == vsizes,
                 "mha_bwd: dq/dk/dv must match q/k/v shapes");

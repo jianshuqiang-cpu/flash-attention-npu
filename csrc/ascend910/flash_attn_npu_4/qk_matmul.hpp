@@ -147,6 +147,22 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
     }
 
     // Stage one Q head-dim segment into columns [segStart, segStart +
+    __aicore__ __attribute__((noinline)) void loadQSplitHeadsFallback(AscendC::LocalTensor<ElementA> dst,
+                                                                      AscendC::GlobalTensor<ElementA> gSrc,
+                                                                      LayoutAInL1 const& layoutAInL1,
+                                                                      LayoutAInL1 const& layoutSeg,
+                                                                      uint32_t tokenNumPerGroup, uint32_t segWidth,
+                                                                      uint32_t singleGroupHeads,
+                                                                      uint32_t srcTokenStride, uint32_t srcHeadStride)
+    {
+        LayoutA denseSrc(tokenNumPerGroup, segWidth, srcTokenStride);
+        for (uint32_t h = 0; h < singleGroupHeads; ++h) {
+            auto dstH = dst[static_cast<uint32_t>(
+                layoutAInL1.GetOffset(MakeCoord(static_cast<uint32_t>(h * tokenNumPerGroup), 0U)))];
+            copyGmToL1A(dstH, gSrc[static_cast<uint64_t>(h) * srcHeadStride], layoutSeg, denseSrc);
+        }
+    }
+
     // segWidth) of the L1 zN block; keeps the parent stride for C0 landing.
     __aicore__ inline void loadQSegmentToL1(AscendC::GlobalTensor<ElementA> gSrc, uint32_t segStart, uint32_t segWidth,
                                             uint32_t srcHeadStride, uint32_t srcTokenStride, uint32_t rowNum,
@@ -161,18 +177,13 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
             LayoutA denseSrc(rowNum, segWidth, srcTokenStride);
             copyGmToL1A(dst, gSrc, layoutSeg, denseSrc);
         } else if constexpr (SPLIT_Q_HEADS) {
-            if (srcHeadStride <= ND2NZ_SRC_D_LIMIT && srcTokenStride <= ND2NZ_SRC_D_LIMIT) {
+            if (__builtin_expect(srcHeadStride <= ND2NZ_SRC_D_LIMIT && srcTokenStride <= ND2NZ_SRC_D_LIMIT, 1)) {
                 LayoutA headSrc(singleGroupHeads, segWidth, srcHeadStride);
                 copyGmToL1A(dst, gSrc, layoutSeg, headSrc, tokenNumPerGroup, srcTokenStride, tokenNumPerGroup,
                             BLOCK_SIZE, rowNumRound);
             } else {
-                // The head pitch (BNSD: maxQSeqlen * embed) exceeds Nd2NzParams::srcDValue (uint16_t)
-                LayoutA denseSrc(tokenNumPerGroup, segWidth, srcTokenStride);
-                for (uint32_t h = 0; h < singleGroupHeads; ++h) {
-                    auto dstH = dst[static_cast<uint32_t>(
-                        layoutAInL1.GetOffset(MakeCoord(static_cast<uint32_t>(h * tokenNumPerGroup), 0U)))];
-                    copyGmToL1A(dstH, gSrc[static_cast<uint64_t>(h) * srcHeadStride], layoutSeg, denseSrc);
-                }
+                loadQSplitHeadsFallback(dst, gSrc, layoutAInL1, layoutSeg, tokenNumPerGroup, segWidth, singleGroupHeads,
+                                        srcTokenStride, srcHeadStride);
             }
         } else {
             LayoutA headSrc(singleGroupHeads, segWidth, srcHeadStride);
@@ -213,18 +224,14 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
             LayoutA denseSrc(rowNum, embed, srcNdStride);
             copyGmToL1A(l1Q, gA, layoutAInL1, denseSrc);
         } else if constexpr (SPLIT_Q_HEADS) {
-            if (static_cast<uint64_t>(layoutA.stride(0)) <= ND2NZ_SRC_D_LIMIT && srcNdStride <= ND2NZ_SRC_D_LIMIT) {
+            if (__builtin_expect(
+                    static_cast<uint64_t>(layoutA.stride(0)) <= ND2NZ_SRC_D_LIMIT && srcNdStride <= ND2NZ_SRC_D_LIMIT,
+                    1)) {
                 copyGmToL1A(l1Q, gA, layoutAInL1, layoutSingleANd, tokenNumPerGroup, srcNdStride, tokenNumPerGroup,
                             BLOCK_SIZE, rowNumRound);
             } else {
-                // Same per-head copy as loadQSegmentToL1, over the whole embed width.
-                LayoutA denseSrc(tokenNumPerGroup, embed, srcNdStride);
-                uint32_t srcHeadStride = static_cast<uint32_t>(layoutA.stride(0));
-                for (uint32_t h = 0; h < singleGroupHeads; ++h) {
-                    auto dstH = l1Q[static_cast<uint32_t>(
-                        layoutAInL1.GetOffset(MakeCoord(static_cast<uint32_t>(h * tokenNumPerGroup), 0U)))];
-                    copyGmToL1A(dstH, gA[static_cast<uint64_t>(h) * srcHeadStride], layoutAInL1, denseSrc);
-                }
+                loadQSplitHeadsFallback(l1Q, gA, layoutAInL1, layoutAInL1, tokenNumPerGroup, embed, singleGroupHeads,
+                                        srcNdStride, static_cast<uint32_t>(layoutA.stride(0)));
             }
         } else {
             copyGmToL1A(l1Q, gA, layoutAInL1, layoutSingleANd, tokenNumPerGroup, srcNdStride, tokenNumPerGroup,

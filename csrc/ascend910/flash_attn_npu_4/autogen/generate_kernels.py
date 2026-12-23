@@ -18,7 +18,6 @@ DTYPE_MAP = {
 LAYOUTS = [
     ("bsnd", "BSND", "FaiKenel::inputLayout::BSND"),
     ("tnd", "TND", "FaiKenel::inputLayout::TND"),
-    ("bnsd", "BNSD", "FaiKenel::inputLayout::BNSD"),
 ]
 
 PRELUDE = "// Copyright (c) 2026, Minghua Shen.\n"
@@ -86,7 +85,7 @@ def get_all_kernels() -> List[Kernel]:
     for dtype in DTYPE_MAP:
         for layout in LAYOUTS:
             kernels.append(fwd_kernel(dtype, layout))
-        for name in ("bsnd", "tnd", "bnsd"):
+        for name in ("bsnd", "tnd"):
             layout = (name, name.upper(), name.upper())
             for softcap in (False, True):
                 kernels.append(bwd_kernel(dtype, layout, softcap))

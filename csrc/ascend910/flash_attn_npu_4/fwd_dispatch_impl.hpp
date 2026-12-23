@@ -23,7 +23,7 @@
                        SOFTCAP><<<launchBlockDim, nullptr, aclStream>>>(                                               \
         fftsAddr, qDevice, kDevice, vDevice, maskDevice, blockTableDevice, oDevice, softmaxLseDevice, qSeqDevice,      \
         kvSeqDevice, workspaceDevice, tilingDevice, runtimeDevice, a.blockTableStride, sequsedQDevice,                 \
-        sequsedKVDevice, kvSeqlenAllocated, sinkDevice, qvDevice)
+        sequsedKVDevice, a.storage, sinkDevice, qvDevice)
 
 #define FWD_BOOL_SWITCH(COND, CONST_NAME, ...)                                                                         \
     do {                                                                                                               \
@@ -58,7 +58,6 @@ void launch_fwd_dtype(const FwdLaunchArgs& a)
     const uint32_t launchBlockDim = a.launchBlockDim;
     const aclrtStream aclStream = a.aclStream;
     const uint64_t fftsAddr = a.fftsAddr;
-    const int64_t kvSeqlenAllocated = a.kv_seqlen_allocated;
     const bool paged_KV = a.paged_KV;
     const bool is_causal = a.is_causal;
     const bool is_local = a.is_local;
@@ -82,9 +81,7 @@ void launch_fwd_dtype(const FwdLaunchArgs& a)
     uint8_t* qvDevice = a.qvDevice;
     (void)flashDecodeFlag;
 
-    // Both native entry points reject paged KV for BNSD.
-    FWD_BOOL_SWITCH(paged_KV, Paged, {
-        constexpr bool IsPaged = Paged && kLayout != FaiKenel::inputLayout::BNSD;
+    FWD_BOOL_SWITCH(paged_KV, IsPaged, {
         FWD_MASK_SWITCH(is_local, is_causal, MaskType, {
             FWD_BOOL_SWITCH(has_softcap, HasSoftcap, { FWD_LAUNCH(DType, IsPaged, MaskType, LAYOUT, HasSoftcap); });
         });
@@ -101,32 +98,23 @@ void launch_fwd_dtype(const FwdLaunchArgs& a)
 // that includes this header, which would undo the per-TU split.
 extern template void launch_fwd_dtype<bfloat16_t, KernelCommon::FaiKenel::inputLayout::BSND>(const FwdLaunchArgs& a);
 extern template void launch_fwd_dtype<bfloat16_t, KernelCommon::FaiKenel::inputLayout::TND>(const FwdLaunchArgs& a);
-extern template void launch_fwd_dtype<bfloat16_t, KernelCommon::FaiKenel::inputLayout::BNSD>(const FwdLaunchArgs& a);
 extern template void launch_fwd_dtype<half, KernelCommon::FaiKenel::inputLayout::BSND>(const FwdLaunchArgs& a);
 extern template void launch_fwd_dtype<half, KernelCommon::FaiKenel::inputLayout::TND>(const FwdLaunchArgs& a);
-extern template void launch_fwd_dtype<half, KernelCommon::FaiKenel::inputLayout::BNSD>(const FwdLaunchArgs& a);
 
-// Dtype-agnostic host entry (declared in fwd_dispatch.hpp): is_bf16 x layout
-// selection happens here, device-side, so host TUs never name the ASC dtype
-// types. gnu::used forces emission (no device TU calls it directly).
 [[gnu::used]] inline void launch_fwd_dispatch(uint32_t layout, const FwdLaunchArgs& a)
 {
     using Layout = KernelCommon::FaiKenel::inputLayout;
     if (a.is_bf16) {
-        if (layout == static_cast<uint32_t>(Layout::BSND)) {
-            launch_fwd_dtype<bfloat16_t, Layout::BSND>(a);
-        } else if (layout == static_cast<uint32_t>(Layout::TND)) {
+        if (layout == static_cast<uint32_t>(Layout::TND)) {
             launch_fwd_dtype<bfloat16_t, Layout::TND>(a);
         } else {
-            launch_fwd_dtype<bfloat16_t, Layout::BNSD>(a);
+            launch_fwd_dtype<bfloat16_t, Layout::BSND>(a);
         }
     } else {
-        if (layout == static_cast<uint32_t>(Layout::BSND)) {
-            launch_fwd_dtype<half, Layout::BSND>(a);
-        } else if (layout == static_cast<uint32_t>(Layout::TND)) {
+        if (layout == static_cast<uint32_t>(Layout::TND)) {
             launch_fwd_dtype<half, Layout::TND>(a);
         } else {
-            launch_fwd_dtype<half, Layout::BNSD>(a);
+            launch_fwd_dtype<half, Layout::BSND>(a);
         }
     }
 }

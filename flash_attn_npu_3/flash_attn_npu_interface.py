@@ -47,93 +47,6 @@ _LAYOUT_BSND = 1
 _LAYOUT_BNSD = 2
 
 
-def _transposed_bnsd_view(t):
-    """``t.transpose(1, 2)`` if ``t`` is packed BNSD storage seen as a BSND view, else ``None``."""
-    if t is None or t.dim() != 4:
-        return None
-    _, n1, _, n3 = t.shape
-    if t.stride(3) == 1 and t.stride(1) == n3 and t.stride(2) == n1 * n3:
-        return t.transpose(1, 2)
-    return None
-
-
-def _detect_layout(q, k, v, page_table, cu_seqlens_k, qv=None):
-    """Return ``(layout, q, k, v, qv, out_transposed)``: the layout code shared with the
-    C++ host, the operands to hand the kernel, and whether ``out`` must be transposed back
-    to match the shape of the query the caller passed in.
-
-    Only a stride match selects BNSD; otherwise rank-4 operands are read as BSND. Paged and
-    cu-packed (TND) Q/K/V are never BNSD.
-    """
-    if k is not None and v is not None and v.dim() != k.dim():
-        raise RuntimeError(
-            "flash_attn_npu_3: key and value must have the same rank for layout detection"
-        )
-
-    if q.dim() != 4 or k.dim() != 4 or page_table is not None or cu_seqlens_k is not None:
-        return _LAYOUT_BSND, q, k, v, qv, False
-
-    if qv is not None:
-        q_bnsd = _transposed_bnsd_view(q)
-        qv_bnsd = _transposed_bnsd_view(qv)
-        k_bnsd = _transposed_bnsd_view(k)
-        v_bnsd = _transposed_bnsd_view(v)
-        if q_bnsd is not None and qv_bnsd is not None and k_bnsd is not None and v_bnsd is not None:
-            return _LAYOUT_BNSD, q_bnsd, k_bnsd, v_bnsd, qv_bnsd, True
-        return _LAYOUT_BSND, q, k, v, qv, False
-
-    q_bnsd = _transposed_bnsd_view(q)
-    k_bnsd = _transposed_bnsd_view(k)
-    v_bnsd = _transposed_bnsd_view(v)
-    if q_bnsd is not None and k_bnsd is not None and v_bnsd is not None:
-        return _LAYOUT_BNSD, q_bnsd, k_bnsd, v_bnsd, qv, True
-
-    return _LAYOUT_BSND, q, k, v, qv, False
-
-
-def _paged_kv_inner_layout(x):
-    """Return the packed inner layout of a logical [page, token, head, dim] cache."""
-    if x is None or x.dim() != 4:
-        return None
-    page_size, num_heads, head_dim = x.shape[1:]
-    if x.stride(1) == num_heads * head_dim and x.stride(2) == head_dim and x.stride(3) == 1:
-        return "BBND"
-    if x.stride(1) == head_dim and x.stride(2) == page_size * head_dim and x.stride(3) == 1:
-        return "BNBD"
-    return None
-
-
-def _prepare_forward_qkv(q, k, v, page_table, *, append_kv):
-    """Apply the same forward stride policy as FA4 and FIA.
-
-    Dense operands use fixed packed kernel strides and are materialized. Paged
-    K/V remain zero-copy when both caches have the same packed BBND or BNBD
-    inner layout; dimension 0 may still be strided. Other paged views fall
-    back to packed BBND storage.
-
-    Append-KV is the exception: replacing a cache with a temporary contiguous
-    copy would lose the API's in-place cache update, so an unsupported cache
-    view is rejected instead of copied.
-    """
-    q = q.contiguous()
-    if page_table is None:
-        if append_kv and (not k.is_contiguous() or not v.is_contiguous()):
-            raise RuntimeError(
-                "FA3 append-KV requires contiguous dense K/V caches because the caches are updated in place"
-            )
-        return q, k.contiguous(), v.contiguous()
-
-    key_layout = _paged_kv_inner_layout(k)
-    value_layout = _paged_kv_inner_layout(v)
-    if key_layout is not None and key_layout == value_layout:
-        return q, k, v
-    if append_kv:
-        raise RuntimeError(
-            "FA3 append-KV requires paged K/V caches with the same packed BBND or BNBD inner layout"
-        )
-    return q, k.contiguous(), v.contiguous()
-
-
 def round_multiple(x, m):
     return (x + m - 1) // m * m
 
@@ -341,11 +254,10 @@ def _flash_attn_forward(
         native_fwd = flash_attn_npu_3.fwd
         mask_args = ()
 
-    q, k, v = _prepare_forward_qkv(
-        q, k, v, page_table, append_kv=k_new is not None or v_new is not None
-    )
+    if use_mask_context:
+        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+        qv = qv.contiguous() if qv is not None else None
     k_new, v_new = [maybe_contiguous(x) for x in (k_new, v_new)]
-    qv = qv.contiguous() if qv is not None else None
     cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new = [
         maybe_contiguous(x) for x in (cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new)
     ]
@@ -541,13 +453,7 @@ def _flash_attn_backward(
     sm_margin: int = 0,
     original_qk_gt_v: bool = False,
 ) -> torch.Tensor:
-    # Same storage detection as forward; retain logical BSND shapes for host/output.
-    if cu_seqlens_q is not None:
-        layout = _LAYOUT_TND
-    else:
-        layout = _detect_layout(q, k, v, None, cu_seqlens_k)[0]
-
-    dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
+    layout = _LAYOUT_TND if cu_seqlens_q is not None else _LAYOUT_BSND
     qk_head_dim, v_head_dim = q.shape[-1], v.shape[-1]
     original_qk_gt_v = original_qk_gt_v or qk_head_dim > v_head_dim
     qk_bucket, v_bucket = _backward_head_dims(qk_head_dim, v_head_dim)
@@ -670,9 +576,9 @@ def _flash_attn_backward_fake(
 
     total_q_padded_rounded = round_multiple(total_q + batch_size * kBlockM, kBlockM)
 
-    dq = torch.empty_like(q) if dq is None else dq
-    dk = torch.empty_like(k) if dk is None else dk
-    dv = torch.empty_like(v) if dv is None else dv
+    dq = torch.empty(q.shape, dtype=q.dtype, device=q.device) if dq is None else dq
+    dk = torch.empty(k.shape, dtype=k.dtype, device=k.device) if dk is None else dk
+    dv = torch.empty(v.shape, dtype=v.dtype, device=v.device) if dv is None else dv
 
     if not is_varlen:
         softmax_d = torch.empty(
@@ -704,7 +610,7 @@ def _backward(ctx, dout, *grads):
     dout, q, k, v, out, head_size_og, head_size_v_og = _pad_bwd_headdim(
         dout, q, k, v, out, ctx.head_size_og
     )
-    dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+    dq, dk, dv = (torch.empty(x.shape, dtype=x.dtype, device=x.device) for x in (q, k, v))
     _flash_attn_backward(
         dout,
         q,
@@ -885,10 +791,7 @@ class FlashAttnFunc(torch.autograd.Function):
         # the AICPU so no D2H/H2D sync breaks the pipeline.
         batch_size, seqlen_q, num_heads, head_size = q.shape
         seqlen_k, num_heads_k = k.shape[1], k.shape[2]
-        # get_scheduler_metadata only takes numbers and reads them as BSND, so the
-        # sizes above come from the pre-detection shapes; BNSD only re-views the
-        # same storage.
-        layout, q, k, v, qv, out_transposed = _detect_layout(q, k, v, None, None, qv)
+        layout = _LAYOUT_BSND
         cache_seqlens = torch.full((batch_size,), seqlen_k, dtype=torch.int32, device=q.device)
         scheduler_metadata = get_scheduler_metadata(
             batch_size,
@@ -963,7 +866,7 @@ class FlashAttnFunc(torch.autograd.Function):
         dout, q, k, v, out, head_size_og, head_size_v_og = _pad_bwd_headdim(
             dout, q, k, v, out, ctx.head_size_og
         )
-        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+        dq, dk, dv = (torch.empty(x.shape, dtype=x.dtype, device=x.device) for x in (q, k, v))
         _flash_attn_backward(
             dout,
             q,
@@ -1156,7 +1059,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         dout, q, k, v, out, head_size_og, head_size_v_og = _pad_bwd_headdim(
             dout, q, k, v, out, ctx.head_size_og
         )
-        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+        dq, dk, dv = (torch.empty(x.shape, dtype=x.dtype, device=x.device) for x in (q, k, v))
         _flash_attn_backward(
             dout,
             q,
@@ -1653,27 +1556,7 @@ def flash_attn_with_kvcache(
             (q.shape[0],), cache_seqlens, dtype=torch.int32, device=k_cache.device
         )
         cache_seqlens = maybe_contiguous(cache_seqlens)
-    # cu_seqlens_q pins the layout to TND; otherwise _detect_layout picks BSND or BNSD.
-    if cu_seqlens_q is not None:
-        layout, out_transposed = _LAYOUT_TND, False
-    else:
-        bsnd_seqlen_k = k_cache.shape[1]
-        layout, q, k_cache, v_cache, qv, out_transposed = _detect_layout(
-            q, k_cache, v_cache, page_table, None, qv
-        )
-        if out_transposed:
-            if k is not None or v is not None:
-                raise NotImplementedError(
-                    "flash_attn_npu_3: 910 backend BNSD layout does not support append-KV (k/v)"
-                )
-            if cache_seqlens is not None:
-                max_seqlen_k_bound = int(cache_seqlens.max().item())
-                if max_seqlen_k_bound > bsnd_seqlen_k:
-                    raise ValueError(
-                        "flash_attn_npu_3: BNSD KV sequence dimension "
-                        f"({bsnd_seqlen_k}) is too small to cover the actual KV length "
-                        f"({max_seqlen_k_bound})"
-                    )
+    layout = _LAYOUT_TND if cu_seqlens_q is not None else _LAYOUT_BSND
     out, softmax_lse = _flash_attn_forward(
         q,
         k_cache,

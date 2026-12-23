@@ -18,6 +18,7 @@
 #include "../../ascend910/flash_attn_npu_3/fwd_resource.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/epilogue/block/block_epilogue.hpp"
+#include "../../ascend910/common/fwd_batch_offsets.hpp"
 #include "tree_softmax.hpp"
 #include "../../ascend910/flash_attn_npu_3/rescale_o.hpp"
 #include "../../ascend910/flash_attn_npu_3/init_outputs.hpp"
@@ -161,7 +162,7 @@ class TreeInferKernel {
         scaleValue = params.tiling.scaleValue;
         softcapValue = params.tiling.softcapValue;
         maxQSeqlen = fATilingData->maxQSeqlen;
-        kvSeqlenAllocated = params.kvSeqlenAllocated;
+        storage = params.tiling.storage;
 
         // FD workspace sizing: reserve head of workspace for gLseFD/gOFD.
         uint64_t Lsesize = 0;
@@ -209,17 +210,16 @@ class TreeInferKernel {
         GlobalTensorBundle globalTensors{gQ,     gK,   gV, gBlockTable, qLengths.actual, kvLengths.actual, gO, gLse,
                                          gLseFD, gOFD, gS, gP,          gOTmp,           gOUpdate,         gQv};
 
-        // Token-major TND output, with independent token/head strides for paged K and V.
-        strideQ = static_cast<uint64_t>(qHeads * embed);
+        strideQ = static_cast<uint64_t>(storage.q.token);
         strideO = static_cast<uint64_t>(qHeads * embedV);
-        strideK = PAGED_CACHE_FLAG ? params.tiling.keyTokenStride : static_cast<uint64_t>(kvHeads * embed);
-        strideV = PAGED_CACHE_FLAG ? params.tiling.valueTokenStride : static_cast<uint64_t>(kvHeads * embedV);
-        qHeadStride = static_cast<uint64_t>(embed);
+        strideK = static_cast<uint64_t>(storage.k.token);
+        strideV = static_cast<uint64_t>(storage.v.token);
+        qHeadStride = static_cast<uint64_t>(storage.q.head);
         oHeadStride = static_cast<uint64_t>(embedV);
-        strideQv = static_cast<uint64_t>(qHeads * embedV);
-        qvHeadStride = static_cast<uint64_t>(embedV);
-        kvHeadStrideK = PAGED_CACHE_FLAG ? params.tiling.keyHeadStride : static_cast<uint64_t>(embed);
-        kvHeadStrideV = PAGED_CACHE_FLAG ? params.tiling.valueHeadStride : static_cast<uint64_t>(embedV);
+        strideQv = static_cast<uint64_t>(storage.qv.token);
+        qvHeadStride = static_cast<uint64_t>(storage.qv.head);
+        kvHeadStrideK = static_cast<uint64_t>(storage.k.head);
+        kvHeadStrideV = static_cast<uint64_t>(storage.v.head);
 
         uint32_t coreIdx = AscendC::GetBlockIdx();
         uint32_t coreNum = AscendC::GetBlockNum();
@@ -283,9 +283,10 @@ class TreeInferKernel {
         blockMmadPV.SetPingPongState(&pingPongState);
         // MLA absorbed: QK K source is the latent cache (v), so QK pages
         // use the value page stride; rope tail stride set in SetMlaRopeK.
-        keyPageStride = params.tiling.keyPageStride;
-        blockMmadQK.SetPageStride(mlaAbsorbed ? params.tiling.valuePageStride : params.tiling.keyPageStride);
-        blockMmadPV.SetPageStride(params.tiling.valuePageStride);
+        keyPageStride = static_cast<uint64_t>(storage.k.outer);
+        blockMmadQK.SetPageStride(mlaAbsorbed ? static_cast<uint64_t>(storage.v.outer)
+                                              : static_cast<uint64_t>(storage.k.outer));
+        blockMmadPV.SetPageStride(static_cast<uint64_t>(storage.v.outer));
 
         uint32_t L1_QK_SIZE = qL1Rows * qL1DynNum * sizeof(ElementQ);
         uint32_t qkKPoolSize = nDynNum * kDynNum * sizeof(ElementK) * DOUBLE_BUFFER;
@@ -335,7 +336,7 @@ class TreeInferKernel {
         // Fused non-paged tasks derive the head geometry per sequence.
         fusedTask = (fATilingData->fusedTask != 0U) && !PAGED_CACHE_FLAG && !FLASH_DECODE_FLAG;
         taskCoreNum = coreNum;
-        totalQTokens = static_cast<uint32_t>(params.tiling.totalQTokens);
+        totalQTokens = static_cast<uint32_t>(storage.totalQTokens);
 
         StackDescriptor descriptors[STACK_SLOTS];
         DelayedPVTaskContext taskContexts[STACK_SLOTS];
@@ -604,28 +605,17 @@ class TreeInferKernel {
         auto& gQv = globalTensors.gQv;
 
         const uint32_t kvSeqlen = kvSeqlenCur;
-        const uint32_t prevQSeqlenSum = static_cast<uint32_t>(gActualQseqlen.GetValue(BIdx));
-        uint32_t prevKvSeqlenSum = 0;
-        if constexpr (!PAGED_CACHE_FLAG) {
-            // A dense cache uses its allocated (not live) batch pitch. Packed
-            // varlen K/V use the cumulative offsets provided by the caller.
-            prevKvSeqlenSum = kvSeqlenAllocated != 0 ? static_cast<uint64_t>(BIdx) * kvSeqlenAllocated
-                                                     : static_cast<uint64_t>(gActualKvseqlen.GetValue(BIdx));
-        }
+        const FwdBatchOffsets batchOffsets = GetFwdBatchOffsets<true, PAGED_CACHE_FLAG>(
+            storage, BIdx, maxQSeqlen, qHeads, maxNumBlocksPerBatch, gActualQseqlen, gActualKvseqlen);
+        const uint32_t prevQSeqlenSum = static_cast<uint32_t>(batchOffsets.outputToken);
 #ifdef __DAV_C220_CUBE__
-        const uint64_t qBOffset = static_cast<uint64_t>(prevQSeqlenSum) * strideQ;
+        const uint64_t qBOffset = batchOffsets.q;
 #endif
-        const uint64_t oBOffset = static_cast<uint64_t>(prevQSeqlenSum) * strideO;
-        uint64_t kBOffset = 0;
-        uint64_t vBOffset = 0;
-        uint64_t blockBOffset = 0;
-        if constexpr (!PAGED_CACHE_FLAG) {
-            kBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideK;
-            vBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideV;
-        } else {
-            blockBOffset = static_cast<uint64_t>(BIdx) * static_cast<uint64_t>(maxNumBlocksPerBatch);
-        }
-        const uint64_t lseBOffset = prevQSeqlenSum;
+        const uint64_t oBOffset = batchOffsets.outputToken * strideO;
+        const uint64_t kBOffset = batchOffsets.k;
+        const uint64_t vBOffset = batchOffsets.v;
+        const uint64_t blockBOffset = batchOffsets.blockTable;
+        const uint64_t lseBOffset = batchOffsets.lse;
         const uint32_t lseHeadStride = totalQTokens;
 
         uint32_t curQNBlockTile = fusedHeadTile != 0U ? fusedHeadTile : GetQNBlockTile(qSeqlen, groupSize);
@@ -962,7 +952,7 @@ class TreeInferKernel {
     uint64_t treeMaskPackedStride = 0;
     bool usePackedMask = false;
     // Non-paged dense cache pitch in tokens. Varlen KV uses cu_seqlens_k.
-    int64_t kvSeqlenAllocated;
+    FwdStorageParams storage;
 
     uint64_t strideQ;
     uint64_t strideO;
@@ -999,9 +989,8 @@ class TreeInferKernel {
 template <class DType, bool PagedCacheFlag, bool HAS_SOFTCAP>
 __global__ __aicore__ void TreeInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR blockTables, GM_ADDR o,
                                      GM_ADDR lse, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR workspace,
-                                     FAInferTilingParams tiling, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv,
-                                     int64_t kvSeqlenAllocated, GM_ADDR qv, GM_ADDR mask, GM_ADDR packedMask,
-                                     uint64_t maskStride, uint64_t packedStride)
+                                     FAInferTilingParams tiling, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv, GM_ADDR qv,
+                                     GM_ADDR mask, GM_ADDR packedMask, uint64_t maskStride, uint64_t packedStride)
 {
     AscendC::SetSyncBaseAddr(fftsAddr);
     constexpr auto lseMode = Epilogue::LseModeT::OUT_ONLY;
@@ -1058,8 +1047,8 @@ __global__ __aicore__ void TreeInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM
     using CombineScale = Epilogue::Block::CombineScale<OType, LseType, SplitInfoType>;
 
     // Keep the shared launch tiling and AICPU metadata ABI untouched.
-    FAIKernelParams params{q,         k,      v,       mask,    blockTables, actualQseqlen, actualKvseqlen,    o, lse,
-                           workspace, tiling, nullptr, nullptr, seqUsedQ,    seqUsedKv,     kvSeqlenAllocated, qv};
+    FAIKernelParams params{q,         k,      v,       mask,    blockTables, actualQseqlen, actualKvseqlen, o, lse,
+                           workspace, tiling, nullptr, nullptr, seqUsedQ,    seqUsedKv,     qv};
     if constexpr (PagedCacheFlag) {
         auto* data = reinterpret_cast<__gm__ FAInferTilingData*>(tiling.tilingDataAddr);
         if (data->flashDecodeFlag != 0U) {
