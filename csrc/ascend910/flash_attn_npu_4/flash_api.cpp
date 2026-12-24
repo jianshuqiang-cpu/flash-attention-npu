@@ -676,10 +676,8 @@ std::vector<at::Tensor> mha_fwd(
         tilingDevice = static_cast<uint8_t*>(tiling_gpu_tensor.data_ptr());
     }
 
-    if (is_causal || is_local) {
-        mask_gpu_tensor = MakeDeviceTriuMask();
-        maskDevice = static_cast<uint8_t*>(mask_gpu_tensor.data_ptr());
-    }
+    // Forward causal and SWA masks are computed arithmetically on-chip; no GM
+    // mask buffer is needed.
 
     at::Tensor seqlenk_gpu_tensor;
     at::Tensor seqlenq_gpu_tensor;

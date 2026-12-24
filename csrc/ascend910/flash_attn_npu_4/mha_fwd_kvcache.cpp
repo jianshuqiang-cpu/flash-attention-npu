@@ -116,7 +116,6 @@ class FAInferKernel {
         AscendC::GlobalTensor<ElementQ>& gQ;
         AscendC::GlobalTensor<ElementK>& gK;
         AscendC::GlobalTensor<ElementK>& gV;
-        AscendC::GlobalTensor<ElementMask>& gMask;
         AscendC::GlobalTensor<int32_t>& gBlockTable;
         AscendC::GlobalTensor<int32_t>& gActualQseqlen;
         AscendC::GlobalTensor<int32_t>& gActualKvseqlen;
@@ -220,8 +219,6 @@ class FAInferKernel {
         gK.SetGlobalBuffer((__gm__ ElementK*)params.k);
         AscendC::GlobalTensor<ElementK> gV;
         gV.SetGlobalBuffer((__gm__ ElementK*)params.v);
-        AscendC::GlobalTensor<ElementMask> gMask;
-        gMask.SetGlobalBuffer((__gm__ ElementMask*)params.mask);
         AscendC::GlobalTensor<int32_t> gBlockTable;
         gBlockTable.SetGlobalBuffer((__gm__ int32_t*)(params.blockTables));
         AscendC::GlobalTensor<int32_t> gActualQseqlen;
@@ -262,7 +259,7 @@ class FAInferKernel {
             (__gm__ ElementOTmp*)(params.workSpace + Lsesize + Losize + mm1OutSize + smOnlineOutSize + mm2OutSize));
 
         GlobalTensorBundle globalTensors{
-            gQ,   gK, gV, gMask, gBlockTable, gActualQseqlen, gActualKvseqlen, gO, gLse, gLseFD,
+            gQ,   gK, gV, gBlockTable, gActualQseqlen, gActualKvseqlen, gO, gLse, gLseFD,
             gOFD, gS, gP, gOTmp, gOUpdate,    gSeqUsedQ,      gSeqUsedKv,      gK, gV,   gQv};
 
         uint32_t coreIdx = AscendC::GetBlockIdx();
@@ -357,9 +354,12 @@ class FAInferKernel {
 
         // The v4 running-max freeze costs accuracy once a Q block spans
         // several KV stacks; single-stack shapes keep the cheaper path.
-        const bool exactMaxNeeded = (embed > NUM_256) && (maxKvSeqlen > kvStackLen);
+        const bool exactMaxNeeded = (embed > NUM_256) && (fATilingData->maxKvSeqlen > kvStackLen);
         const float rescaleThreshold = exactMaxNeeded ? 0.0f : 4.0f;
         epilogueOnlineSoftmax.init(resource, scaleValue, softcapValue, rescaleThreshold);
+        if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_SWA) {
+            epilogueOnlineSoftmax.InitArithMask(resource);
+        }
         epilogueRescaleO.init(resource);
 
         coreIdx = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
@@ -681,7 +681,6 @@ class FAInferKernel {
         auto& gQ = globalTensors.gQ;
         auto& gK = globalTensors.gK;
         auto& gV = globalTensors.gV;
-        auto& gMask = globalTensors.gMask;
         auto& gBlockTable = globalTensors.gBlockTable;
         auto& gActualQseqlen = globalTensors.gActualQseqlen;
         auto& gActualKvseqlen = globalTensors.gActualKvseqlen;
@@ -1006,22 +1005,22 @@ class FAInferKernel {
         }
 #endif
 #ifdef __DAV_C220_VEC__
+        const typename EpilogueOnlineSoftmax::TaskPlan softmaxTaskPlan =
+            EpilogueOnlineSoftmax::MakeTaskPlan(rowNum, qSBlockSize, qNBlockSize);
         // Causal mask bounds are task invariants: hoist them out of the per-tile
         // loop so each KV tile only compares against the cached values.
         int64_t causalTriUp = 0;
-        uint32_t causalTriDown = 0;
         uint32_t causalLastNoMaskTile = 0;
         if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_CAUSAL) {
             causalTriUp = static_cast<int64_t>(noSkipKvS) - static_cast<int64_t>(qSBlockSize);
-            causalTriDown = static_cast<uint32_t>(noSkipKvS);
             if (causalTriUp + 1U == kvSeqlen) {
                 causalLastNoMaskTile = kvSLoopNumTotal - 1U;
             } else if (causalTriUp + 1U == kvSeqlenOld) {
                 causalLastNoMaskTile = kvStartOld - 1U;
             } else if (causalTriUp + 1U < kvSeqlenOld) {
-                causalLastNoMaskTile = (causalTriUp + 1U) / MAX_KV_STACK_LEN - 1U;
+                causalLastNoMaskTile = (causalTriUp + 1U) / kvStackLen - 1U;
             } else {
-                causalLastNoMaskTile = kvStartOld + (causalTriUp + 1U - kvSeqlenOld) / MAX_KV_STACK_LEN - 1U;
+                causalLastNoMaskTile = kvStartOld + (causalTriUp + 1U - kvSeqlenOld) / kvStackLen - 1U;
             }
         }
 #endif
@@ -1120,30 +1119,26 @@ class FAInferKernel {
 #endif
 #ifdef __DAV_C220_VEC__
                 LayoutP layOutP(rowNum, desc.stackSeqTile, stackSeqTilePad);
-                LayoutMask layOutMask(COMP_TRIU_MASK_DIM_LEN, COMP_TRIU_MASK_DIM_LEN);
                 uint64_t gmOffsetP = gmOffsetS;
                 uint32_t kvSStartIdx = isAppendBlock ? kvSeqlenOld + kvSIdxLocal * kvStackLen : kvSIdx * kvStackLen;
                 uint32_t kvSEndIdx = kvSStartIdx + desc.stackSeqTile;
+                const bool isFlashDecode = (flashDecodeFlag != 0U);
                 if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_CAUSAL) {
                     const int64_t triUp = causalTriUp;
-                    const uint32_t triDown = causalTriDown;
                     bool doTriUMask = triUp < static_cast<int64_t>(kvSEndIdx - 1U);
-                    // A single call site per branch: the softmax body is fully
-                    // inlined, so duplicating the call for the flash-decode flag
-                    // doubles the per-tile instruction footprint (icache pressure).
-                    const bool isFlashDecode = (flashDecodeFlag != 0U);
                     if (doTriUMask) {
-                        epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], gMask, layOutP, layOutS, layOutMask,
-                                              actualBlockShapeQK, desc.firstStack, qSBlockSize, qNBlockSize,
-                                              curStackTileMod, desc.taskStateSlot, qkReady, softmaxPingPongFlag, triUp,
-                                              triDown, kvSStartIdx, kvSEndIdx, isFlashDecode ? isSplitKV : false);
+                        const int64_t diagS0 = triUp - static_cast<int64_t>(kvSStartIdx);
+                        epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK,
+                                              softmaxTaskPlan, desc.firstStack, qSBlockSize, curStackTileMod,
+                                              desc.taskStateSlot, qkReady, softmaxPingPongFlag, diagS0,
+                                              isFlashDecode ? isSplitKV : false);
                     } else {
                         const uint32_t lastNoMaskTile = causalLastNoMaskTile;
                         const int32_t lastNoMaskStackId =
                             isFlashDecode ? ((int32_t)lastNoMaskTile - (int32_t)kvStart) : (int32_t)lastNoMaskTile;
                         epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK,
-                                              desc.firstStack, (stackSeqCount == lastNoMaskStackId), qSBlockSize,
-                                              qNBlockSize, curStackTileMod, desc.taskStateSlot, qkReady,
+                                              softmaxTaskPlan, desc.firstStack, (stackSeqCount == lastNoMaskStackId),
+                                              qSBlockSize, qNBlockSize, curStackTileMod, desc.taskStateSlot, qkReady,
                                               softmaxPingPongFlag, isFlashDecode ? isSplitKV : false, false, false);
                     }
                 } else if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_SWA) {
@@ -1167,12 +1162,12 @@ class FAInferKernel {
                     if (doTriUMask) {
                         startsWithMaskTile = true;
                         startsWithMaskThenNomaskFlag = true;
-                        epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], gMask, layOutP, layOutS, layOutMask,
-                                              actualBlockShapeQK, desc.firstStack, qSBlockSize, qNBlockSize,
-                                              curStackTileMod, desc.taskStateSlot, qkReady, softmaxPingPongFlag,
-                                              kvSStartIdx, doTriUPreMask, doTriUNextMask, windowSizeLeftStartLen,
-                                              windowSizeLeftEndLen, windowSizeRightStartLen, windowSizeRightEndLen,
-                                              (flashDecodeFlag != 0U) ? isSplitKV : false);
+                        const int64_t leftS0 = windowSizeLeftStartLen - kvStartI;
+                        const int64_t rightS0 = windowSizeRightStartLen - kvStartI;
+                        epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK,
+                                              softmaxTaskPlan, desc.firstStack, qSBlockSize, curStackTileMod,
+                                              desc.taskStateSlot, qkReady, softmaxPingPongFlag, rightS0,
+                                              isFlashDecode ? isSplitKV : false, leftS0, doTriUPreMask, doTriUNextMask);
                     } else {
                         bool isLastNoMaskStackTile =
                             notNextMask || (windowSizeRightStartLen >= kvSeqlen) || (windowSizeRightStartLen < 0);
@@ -1181,17 +1176,17 @@ class FAInferKernel {
                                                                               : RoundDown(kvSeqlenLimit, kvStackLen);
                         uint32_t noMaskStackSeqNum = (alignedKvSeqlenLimit - kvStart * kvStackLen) / kvStackLen;
                         epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK,
-                                              desc.firstStack, (stackSeqCount == noMaskStackSeqNum - 1), qSBlockSize,
-                                              qNBlockSize, curStackTileMod, desc.taskStateSlot, qkReady,
-                                              softmaxPingPongFlag, (flashDecodeFlag != 0U) ? isSplitKV : false,
+                                              softmaxTaskPlan, desc.firstStack, (stackSeqCount == noMaskStackSeqNum - 1),
+                                              qSBlockSize, qNBlockSize, curStackTileMod, desc.taskStateSlot, qkReady,
+                                              softmaxPingPongFlag, isFlashDecode ? isSplitKV : false,
                                               startsWithMaskTile, startsWithMaskThenNomaskFlag);
                         startsWithMaskTile = false;
                     }
                 } else {
                     epilogueOnlineSoftmax(gP[gmOffsetP], gS[gmOffsetS], layOutP, layOutS, actualBlockShapeQK,
-                                          desc.firstStack, 0, qSBlockSize, qNBlockSize, curStackTileMod,
-                                          desc.taskStateSlot, qkReady, softmaxPingPongFlag,
-                                          (flashDecodeFlag != 0U) ? isSplitKV : false, false, false);
+                                          softmaxTaskPlan, desc.firstStack, 0, qSBlockSize, qNBlockSize,
+                                          curStackTileMod, desc.taskStateSlot, qkReady, softmaxPingPongFlag,
+                                          isFlashDecode ? isSplitKV : false, false, false);
                 }
                 Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(softmaxReady);
 #endif
