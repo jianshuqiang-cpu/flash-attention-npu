@@ -264,8 +264,8 @@ std::vector<at::Tensor> mha_fwd(
     const bool has_q_v = q_v_.has_value();
     at::Tensor qv_view = has_q_v ? q_v_.value() : at::Tensor();
     if (layout == static_cast<int64_t>(FwdLayout::BNSD)) {
-        TORCH_CHECK(q_view.dim() == 4 && k_view.dim() == 4 && v_view.dim() == 4,
-                    "BNSD layout requires 4-dimensional q/k/v");
+        TORCH_CHECK(q_view.dim() == 4 && k_view.dim() == 4 && v_view.dim() == 4 && (!has_q_v || qv_view.dim() == 4),
+                    "BNSD layout requires 4-dimensional q/k/v/qv");
         TORCH_CHECK(!paged_KV && !is_varlen_kv && !appendKV,
                     "legacy BNSD layout requires dense non-paged caches without append-KV");
         q_view = q_view.transpose(1, 2);
@@ -275,6 +275,8 @@ std::vector<at::Tensor> mha_fwd(
             qv_view = qv_view.transpose(1, 2);
         }
     }
+    TORCH_CHECK((k_view.dim() == 3 || k_view.dim() == 4) && v_view.dim() == k_view.dim(),
+                "k and v must both be 3-D or 4-D with matching rank");
     const auto sizes = q_view.sizes();
 
     int batch_size = 0;
@@ -369,16 +371,20 @@ std::vector<at::Tensor> mha_fwd(
 
     int64_t kvCacheSeqlen = 0; // per-batch cache capacity in append mode
     int64_t kvNewSeqlen = 0;   // per-batch new length in append mode
+    at::Tensor k_new_view;
+    at::Tensor v_new_view;
     if (appendKV) {
-        auto k_new = k_new_.value();
-        auto v_new = v_new_.value();
+        TORCH_CHECK(v_new_.has_value(), "NPU FlashAttention append-KV: v_new must be provided together with k_new");
+        k_new_view = k_new_.value().contiguous();
+        v_new_view = v_new_.value().contiguous();
+        const auto& k_new = k_new_view;
+        const auto& v_new = v_new_view;
         TORCH_CHECK(!is_varlen_kv, "NPU FlashAttention append-KV does not support varlen-KV (cu_seqlens_k) yet");
         if (paged_KV) {
             TORCH_CHECK(max_num_blocks_per_seq > 0, "append-KV with paged KV cache requires a non-empty page table");
             TORCH_CHECK(batch_size == static_cast<int32_t>(page_table_.value().size(0)),
                         "append-KV with paged KV cache requires batch_size to equal the page table batch size");
         }
-        TORCH_CHECK(v_new_.has_value(), "NPU FlashAttention append-KV: v_new must be provided together with k_new");
         TORCH_CHECK(seqused_k_.has_value(),
                     "NPU FlashAttention append-KV requires seqused_k (cache_seqlens) with the per-batch "
                     "cached lengths");
@@ -746,8 +752,8 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.qDevice = qDevice;
     fwd_args.kDevice = kDevice;
     fwd_args.vDevice = vDevice;
-    fwd_args.kNewDevice = appendKV ? static_cast<uint8_t*>(k_new_.value().data_ptr()) : nullptr;
-    fwd_args.vNewDevice = appendKV ? static_cast<uint8_t*>(v_new_.value().data_ptr()) : nullptr;
+    fwd_args.kNewDevice = appendKV ? static_cast<uint8_t*>(k_new_view.data_ptr()) : nullptr;
+    fwd_args.vNewDevice = appendKV ? static_cast<uint8_t*>(v_new_view.data_ptr()) : nullptr;
     fwd_args.maskDevice = maskDevice;
     fwd_args.blockTableDevice = blockTableDevice;
     fwd_args.oDevice = oDevice;
@@ -780,7 +786,7 @@ std::vector<at::Tensor> mha_fwd(
                       {"softmax_scale", softmax_scale}, {"softcap", softcap},
                       {"max_seqlen_q", is_varlen_q ? max_seqlen_q_ : std::nullopt}, {"max_seqlen_k", max_seqlen_k_},
                       {"num_splits", fa_profile::When((paged_KV && is_varlen_q) || mlaDecodePerfShape, num_splits)})},
-        [fwd_args, is_varlen_q] {
+        [fwd_args, is_varlen_q, q_view, k_view, v_view, qv_view, k_new_view, v_new_view, seqlenk_gpu_tensor] {
             if (is_varlen_q) {
                 launch_fwd<FaiKenel::inputLayout::TND>(fwd_args);
             } else {
@@ -1155,14 +1161,14 @@ std::vector<at::Tensor> mha_bwd(
     if (is_mla_headdim) {
         blockDim = static_cast<uint32_t>(fagTilingData.aicNum);
     }
-    for (const auto& tensor : {q, k, v, out, dout}) {
-        TORCH_CHECK(tensor.stride(is_varlen_q ? 0 : 1) >= tensor.size(-1), "mha_bwd: token rows must not overlap");
-    }
     auto tensor_strides = [is_varlen_q](const at::Tensor& tensor) {
-        return FagTensorStrides{is_varlen_q ? 0 : tensor.stride(0), tensor.stride(is_varlen_q ? 0 : 1),
-                                tensor.stride(is_varlen_q ? 1 : 2)};
+        const FwdTensorStrides s = GetFwdStrides(tensor);
+        return FagTensorStrides{is_varlen_q ? 0 : s.outer, s.token, s.head};
     };
-    const bool usePairedKv = FAGTiling::CanUsePairedKv(fagInfo, fagTilingData);
+    const FagTensorStrides kStrides = tensor_strides(k);
+    const FagTensorStrides vStrides = tensor_strides(v);
+    const bool usePairedKv =
+        FAGTiling::CanUsePairedKv(fagInfo, fagTilingData) && kStrides.sequence <= 65535 && vStrides.sequence <= 65535;
     const bool densePipe = !is_bnsd && !deterministic && !has_attn_mask && !has_softcap && fagInfo.allowDsLo &&
                            fagTilingData.keepProb == 1.0f && !fagInfo.qUsedLenList && !fagInfo.kvUsedLenList &&
                            max_seqlen_q == 2048 && max_seqlen_k == 2048 && nheads == 128 &&

@@ -702,7 +702,9 @@ class FlashAttentionScoreGrad {
             // widths for L0A offsets and C0 repeats in both matrix products.
             bool tscmSafe = d == 128 && value_d == 128 && dbParam.s1CvExtend >= static_cast<int32_t>(C0_SIZE) &&
                             dbParam.s2CvExtend >= static_cast<int32_t>(C0_SIZE) &&
-                            dbParam.s1CvExtend <= tscmMaxExtend && dbParam.s2CvExtend <= tscmMaxExtend;
+                            dbParam.s1CvExtend <= tscmMaxExtend && dbParam.s2CvExtend <= tscmMaxExtend &&
+                            inputStrides.q.sequence <= 65535 && inputStrides.k.sequence <= 65535 &&
+                            inputStrides.v.sequence <= 65535 && inputStrides.dout.sequence <= 65535;
             if constexpr (INPUT_LAYOUT == TND) {
                 // Q-longer-than-K varlen batches can contain a fully masked causal
                 // prefix. Use the fallback for this TND shape class because TSCM

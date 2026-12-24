@@ -652,7 +652,7 @@ class TreeInferKernel {
                              static_cast<uint64_t>(qNStartIdx) * qHeadStride;
         // MLA absorbed: latent query shares Q's token/head indexing but its
         // own pitch in the packed query.
-        const uint64_t qvBOffset = static_cast<uint64_t>(prevQSeqlenSum) * strideQv;
+        const uint64_t qvBOffset = batchOffsets.qv;
         uint64_t gmOffsetQv = qvBOffset + static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * strideQv +
                               static_cast<uint64_t>(qNStartIdx) * qvHeadStride;
         uint64_t gmOffsetK = kBOffset + static_cast<uint64_t>(kvNIdx) * kvHeadStrideK;
@@ -1017,7 +1017,7 @@ __global__ __aicore__ void TreeInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM
 
     using L1TileShapeQK = GemmShape<Q_TILE_CEIL, 128, 128>;
     using L0TileShapeQK = GemmShape<128, 128, 128>;
-    using DispatchPolicyQK = Gemm::MmadAtlasA2FAIQKT<PagedCacheFlag, false, false>;
+    using DispatchPolicyQK = Gemm::MmadAtlasA2FAIQKT<PagedCacheFlag, false, true>;
     using QType = Gemm::GemmType<ElementQ, LayoutQ>;
     using KType = Gemm::GemmType<ElementK, LayoutK>;
     using SType = Gemm::GemmType<ElementS, LayoutS>;

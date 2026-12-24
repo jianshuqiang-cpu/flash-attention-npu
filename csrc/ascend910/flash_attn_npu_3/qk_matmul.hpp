@@ -264,7 +264,8 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
 
     __aicore__ inline void getKVOffset(uint64_t& kOffset, uint32_t nIdx, uint32_t nowNIdx, uint32_t strideKV)
     {
-        kOffset = nIdx * maxKVStackLen * strideKV + nowNIdx * l1NDynamic * strideKV;
+        kOffset = static_cast<uint64_t>(nIdx) * maxKVStackLen * strideKV +
+                  static_cast<uint64_t>(nowNIdx) * l1NDynamic * strideKV;
     }
 
     __aicore__ inline void getKVOffset(AscendC::GlobalTensor<int32_t>& gBlockTable, uint64_t& kOffset, uint32_t nowNIdx,
@@ -554,7 +555,7 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
                                           nActual, l1KPingPongFlag, cachePageSize != 0U);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1KPingPongFlag);
                     if (doCopyback && mL0Idx == 0U) {
-                        const uint32_t gBOffset = rowBase * strideKV + dSlice * l1KDynamic;
+                        const uint64_t gBOffset = static_cast<uint64_t>(rowBase) * strideKV + dSlice * l1KDynamic;
                         writebackK(gB, gBOffset, nL1Idx, nActual, kActual, strideKV, dSlice * l1KDynamic);
                     }
 
@@ -607,7 +608,7 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
     }
 
     // newkv to kvcache: GM -> L1 -> GM
-    __aicore__ inline void writebackK(AscendC::GlobalTensor<ElementB>& gB, uint32_t gBOffset, uint32_t nL1Idx,
+    __aicore__ inline void writebackK(AscendC::GlobalTensor<ElementB>& gB, uint64_t gBOffset, uint32_t nL1Idx,
                                       uint32_t nActual, uint32_t kActual, uint32_t strideKV,
                                       uint32_t cacheColumnOffset = 0U)
     {

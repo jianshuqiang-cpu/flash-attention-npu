@@ -196,8 +196,8 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
                                out_v.is_contiguous() && dout_v.is_contiguous();
     const bool useTilingCache = uniformPrefixes && allContiguous;
     auto tensor_strides = [is_varlen_q](const at::Tensor& tensor) {
-        return FagTensorStrides{is_varlen_q ? 0 : tensor.stride(0), tensor.stride(is_varlen_q ? 0 : 1),
-                                tensor.stride(is_varlen_q ? 1 : 2)};
+        const FwdTensorStrides s = GetFwdStrides(tensor);
+        return FagTensorStrides{is_varlen_q ? 0 : s.outer, s.token, s.head};
     };
     struct Entry {
         decltype(key) key;

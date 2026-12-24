@@ -184,7 +184,6 @@ std::vector<at::Tensor> mha_fwd(
 
     // Input layout: 0 = TND (varlen packed), 1 = BSND, 2 = BNSD (legacy).
     TORCH_CHECK(layout >= 0 && layout <= 2, "layout must be 0 (TND), 1 (BSND) or 2 (BNSD)");
-    const bool is_tnd_layout = (layout == 0);
 
     if (is_varlen_kv) {
         cu_seqlens_k = cu_seqlens_k_.value();
@@ -198,8 +197,9 @@ std::vector<at::Tensor> mha_fwd(
     at::Tensor v_view = v;
     const bool has_q_v = q_v_.has_value();
     at::Tensor qv_view = has_q_v ? q_v_.value() : at::Tensor();
-    PrepareFwdViews(layout, is_varlen_q, is_varlen_kv, paged_KV, /*appendKV=*/false, q_view, k_view, v_view,
-                    has_q_v ? &qv_view : nullptr);
+    const FwdLayout resolved_layout = PrepareFwdViews(layout, is_varlen_q, is_varlen_kv, paged_KV, /*appendKV=*/false,
+                                                      q_view, k_view, v_view, has_q_v ? &qv_view : nullptr);
+    const bool is_tnd_layout = (resolved_layout == FwdLayout::TND);
 
     int head_size_v = static_cast<int>(v_view.size(-1));
     if (has_q_v) {
@@ -371,13 +371,13 @@ std::vector<at::Tensor> mha_fwd(
         runtimeData.set_scaleValue(softmax_scale);
     }
     runtimeData.set_softcapValue(softcap);
-    runtimeData.set_keyPageStride(paged_KV ? static_cast<uint64_t>(k.stride(0)) : 0U);
-    runtimeData.set_valuePageStride(paged_KV ? static_cast<uint64_t>(v.stride(0)) : 0U);
-    runtimeData.set_keyTokenStride(paged_KV ? static_cast<uint64_t>(k.stride(1)) : 0U);
-    runtimeData.set_valueTokenStride(paged_KV ? static_cast<uint64_t>(v.stride(1)) : 0U);
-    runtimeData.set_keyHeadStride(paged_KV ? static_cast<uint64_t>(k.stride(2)) : 0U);
-    runtimeData.set_valueHeadStride(paged_KV ? static_cast<uint64_t>(v.stride(2)) : 0U);
-    runtimeData.set_totalQTokens(is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0U);
+    runtimeData.set_keyPageStride(0U);
+    runtimeData.set_valuePageStride(0U);
+    runtimeData.set_keyTokenStride(0U);
+    runtimeData.set_valueTokenStride(0U);
+    runtimeData.set_keyHeadStride(0U);
+    runtimeData.set_valueHeadStride(0U);
+    runtimeData.set_totalQTokens(0U);
     if (use_explicit_metadata) {
         // Allocate a per-call device runtime buffer; it is written asynchronously
         // by the AICPU WriteFARuntime kernel below (a synchronous H2D copy is
@@ -706,7 +706,7 @@ std::vector<at::Tensor> mha_fwd(
                       {"softmax_scale", softmax_scale}, {"softcap", softcap},
                       {"max_seqlen_q", is_varlen_q ? max_seqlen_q_ : std::nullopt}, {"max_seqlen_k", max_seqlen_k_},
                       {"num_splits", fa_profile::When((paged_KV && is_varlen_q) || mlaDecodePerfShape, num_splits)})},
-        [fwd_args, seqlenk_gpu_tensor, learnable_sink_hold] {
+        [fwd_args, seqlenk_gpu_tensor, learnable_sink_hold, q_view, k_view, v_view, qv_view] {
             (void)learnable_sink_hold;
             if (fwd_args.layout == FaiKenel::inputLayout::TND) {
                 launch_fwd<FaiKenel::inputLayout::TND>(fwd_args);
@@ -1063,12 +1063,9 @@ std::vector<at::Tensor> mha_bwd(
     if (is_mla_headdim) {
         blockDim = static_cast<uint32_t>(fagTilingData.aicNum);
     }
-    for (const auto& tensor : {q, k, v, out, dout}) {
-        TORCH_CHECK(tensor.stride(is_varlen_q ? 0 : 1) >= tensor.size(-1), "mha_bwd: token rows must not overlap");
-    }
     auto tensor_strides = [is_varlen_q](const at::Tensor& tensor) {
-        return FagTensorStrides{is_varlen_q ? 0 : tensor.stride(0), tensor.stride(is_varlen_q ? 0 : 1),
-                                tensor.stride(is_varlen_q ? 1 : 2)};
+        const FwdTensorStrides s = GetFwdStrides(tensor);
+        return FagTensorStrides{is_varlen_q ? 0 : s.outer, s.token, s.head};
     };
     fagTilingData.inputStrides = {tensor_strides(q),    tensor_strides(k),   tensor_strides(v),
                                   tensor_strides(dout), tensor_strides(out), 1};

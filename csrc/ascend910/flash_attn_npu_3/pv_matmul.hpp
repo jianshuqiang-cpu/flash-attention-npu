@@ -161,7 +161,7 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
 
     __aicore__ inline void getKVOffset(uint64_t& kOffset, uint32_t nIdx, uint32_t& strideKV)
     {
-        kOffset = nIdx * maxKVStackLen * strideKV;
+        kOffset = static_cast<uint64_t>(nIdx) * maxKVStackLen * strideKV;
     }
 
     __aicore__ inline void getKVOffset(AscendC::GlobalTensor<int32_t>& gBlockTable, uint64_t& kOffset,
@@ -409,8 +409,8 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                 return;
             }
         }
-        const uint32_t gOffset =
-            nIdx * maxKVStackLen * strideKV + kChunkIdx * l1KDynamic * strideKV + nSliceIdx * l1VSliceWidth;
+        const uint64_t gOffset = static_cast<uint64_t>(nIdx) * maxKVStackLen * strideKV +
+                                 static_cast<uint64_t>(kChunkIdx) * l1KDynamic * strideKV + nSliceIdx * l1VSliceWidth;
         auto layoutBTile = layoutB.GetTileLayout(MakeCoord(kChunkLen, nSliceLen));
         copyGmToL1B(l1BTensor[stage], gB[gOffset], layoutBInL1, layoutBTile);
     }

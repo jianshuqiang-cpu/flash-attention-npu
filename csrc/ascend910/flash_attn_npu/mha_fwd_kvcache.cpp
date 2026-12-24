@@ -30,7 +30,6 @@
 #include "catlass/layout/layout.hpp"
 
 #include "kernel_common.hpp"
-#include "../common/fwd_batch_offsets.hpp"
 #include "kernel_operator.h"
 #include "tilingdata.h"
 #include "drop_mask_compact.h"
@@ -339,7 +338,7 @@ class FAInferKernel {
 
         totalQTokens = 0;
         if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
-            totalQTokens = static_cast<uint32_t>(gActualQseqlen.GetValue(batch));
+            totalQTokens = static_cast<uint32_t>(params.storage.totalQTokens);
         }
 
         StackDescriptor descriptors[STACK_SLOTS];
@@ -980,10 +979,13 @@ class FAInferKernel {
                 // Newkv blocks read the contiguous k_new tensor and write back
                 // into the cache (page-addressed when paged); old blocks read
                 // the cache via the page table.
+                const uint32_t kSrcStride =
+                    isAppendBlock ? static_cast<uint32_t>(kvHeads * embed) : static_cast<uint32_t>(strideK);
+                LayoutK layoutKSrc(kSrcStride, stackSeqTile);
                 if constexpr (PAGED_CACHE_FLAG) {
                     blockMmadQK(gQ[gmOffsetQ], gQKSrc[qkSrcOffset], gS[gmOffsetS],
-                                isAppendBlock ? gBlockTable : gBlockTable[blockBOffset], layoutQTemp, layoutKTemp,
-                                layOutS, actualBlockShapeQK, kvSIdxLocal, kvSLoopNumTotal, pagedBlockSize, strideK,
+                                isAppendBlock ? gBlockTable : gBlockTable[blockBOffset], layoutQTemp, layoutKSrc,
+                                layOutS, actualBlockShapeQK, kvSIdxLocal, kvSLoopNumTotal, pagedBlockSize, kSrcStride,
                                 doCopyback, gK[gmOffsetK], qkCacheOffset, gBlockTable,
                                 isAppendBlock ? pagedBlockSize : 0U, static_cast<uint32_t>(blockBOffset));
                 } else {
@@ -996,8 +998,8 @@ class FAInferKernel {
                         uint64_t kHeadOffset = static_cast<uint64_t>(seg) * kvHeadStrideK;
                         blockMmadQK(gQ[gmOffsetQ + static_cast<uint64_t>(seg * segN) * qHeadStride],
                                     gQKSrc[qkSrcOffset + kHeadOffset], gS[gmOffsetS + seg * segRows * stackSeqTilePad],
-                                    gBlockTable, layoutSegmentQ, layoutKTemp, layoutSegmentS, segmentShapeQK,
-                                    kvSIdxLocal, kvSLoopNumTotal, pagedBlockSize, strideK, doCopyback,
+                                    gBlockTable, layoutSegmentQ, layoutKSrc, layoutSegmentS, segmentShapeQK,
+                                    kvSIdxLocal, kvSLoopNumTotal, pagedBlockSize, kSrcStride, doCopyback,
                                     gK[gmOffsetK + kHeadOffset], qkCacheOffset, AscendC::GlobalTensor<int32_t>(), 0, 0,
                                     seg * segL1Stride);
                     }
@@ -1133,6 +1135,9 @@ class FAInferKernel {
                 LayoutOTmp layoutOTmp(pvDesc.rowNum, embedV, embedRoundV);
 #ifdef __DAV_C220_CUBE__
                 auto gPVSrc = pvDesc.isAppendBlock ? gVNew : gV;
+                const uint32_t vSrcStride =
+                    pvDesc.isAppendBlock ? static_cast<uint32_t>(kvHeads * embedV) : static_cast<uint32_t>(strideV);
+                LayoutV layoutVSrc(stackSeqTile, vSrcStride);
                 LayoutP layoutPTemp(pvDesc.rowNum, pvDesc.stackSeqTile, stackSeqTilePad);
                 uint64_t gmOffsetP =
                     coreIdx * WORKSPACE_BLOCK_SIZE_DB * STACK_SLOTS + pvDesc.slot * WORKSPACE_BLOCK_SIZE_DB;
@@ -1141,8 +1146,8 @@ class FAInferKernel {
                     blockMmadPV.resetBlockStart(pvDesc.kvSIdx, pagedBlockSize);
                     blockMmadPV(gP[gmOffsetP], gPVSrc[pvDesc.gmOffsetVSrc], gOTmp[gmOffsetOTmp],
                                 pvDesc.isAppendBlock ? gBlockTable : gBlockTable[pvDesc.blockBOffset], layoutPTemp,
-                                layoutVTemp, layoutOTmp, actualBlockShapePV, pvDesc.kvSIdx, pvDesc.kvSLoopNumTotal,
-                                pagedBlockSize, pvDesc.noSkipKvS, strideV, blockStackNum, softmaxReady,
+                                layoutVSrc, layoutOTmp, actualBlockShapePV, pvDesc.kvSIdx, pvDesc.kvSLoopNumTotal,
+                                pagedBlockSize, pvDesc.noSkipKvS, vSrcStride, blockStackNum, softmaxReady,
                                 pvDesc.doCopyback, gV[pvDesc.gmOffsetV], pvDesc.pvCacheOffset, gBlockTable,
                                 pvDesc.isAppendBlock ? pagedBlockSize : 0U, static_cast<uint32_t>(pvDesc.blockBOffset));
                 } else {
@@ -1158,8 +1163,8 @@ class FAInferKernel {
                         blockMmadPV(gP[gmOffsetP + seg * pvSegRows * stackSeqTilePad],
                                     gPVSrc[pvDesc.gmOffsetVSrc + vHeadOffset],
                                     gOTmp[gmOffsetOTmp + seg * pvSegRows * embedRoundV], gBlockTable, layoutSegmentP,
-                                    layoutVTemp, layoutSegmentO, segmentShapePV, pvDesc.kvSIdx, pvDesc.kvSLoopNumTotal,
-                                    pagedBlockSize, pvDesc.noSkipKvS, strideV, blockStackNum, softmaxReady,
+                                    layoutVSrc, layoutSegmentO, segmentShapePV, pvDesc.kvSIdx, pvDesc.kvSLoopNumTotal,
+                                    pagedBlockSize, pvDesc.noSkipKvS, vSrcStride, blockStackNum, softmaxReady,
                                     pvDesc.doCopyback, gV[pvDesc.gmOffsetV + vHeadOffset], pvDesc.pvCacheOffset,
                                     AscendC::GlobalTensor<int32_t>(), 0, 0, seg == 0);
                     }

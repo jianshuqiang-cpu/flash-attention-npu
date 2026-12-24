@@ -343,3 +343,103 @@ def test_varlen_strided_autograd(version, causal):
     torch.testing.assert_close(q.grad, q_c.grad, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(k.grad, k_c.grad, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(v.grad, v_c.grad, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("version", [2, 3], ids=["fa2", "fa3"])
+@pytest.mark.parametrize("page_size", [1, 16], ids=["page1", "page16"])
+def test_append_kv_noncontiguous_new_and_page_size_1(version, page_size):
+    """Append-KV with non-contiguous k_new/v_new (stride(-1)==1) and page_size==1."""
+    fa = _fa_module(version)
+    torch.manual_seed(1021)
+    B, H, Hk, D, s_old, s_new = 2, 8, 4, 64, 2, 3
+    max_pages = (s_old + s_new + page_size - 1) // page_size
+    num_pages = B * max_pages
+    q = torch.randn(B, s_new, H, D, device="npu", dtype=torch.bfloat16)
+    k_cache_ref = torch.randn(num_pages, page_size, Hk, D, device="npu", dtype=torch.bfloat16)
+    v_cache_ref = torch.randn(num_pages, page_size, Hk, D, device="npu", dtype=torch.bfloat16)
+    k_cache = k_cache_ref.clone()
+    v_cache = v_cache_ref.clone()
+    k_new_c = torch.randn(B, s_new, Hk, D, device="npu", dtype=torch.bfloat16)
+    v_new_c = torch.randn(B, s_new, Hk, D, device="npu", dtype=torch.bfloat16)
+    # Non-contiguous BNSD-transposed k_new/v_new with stride(-1) == 1.
+    k_new_nc = k_new_c.transpose(1, 2).contiguous().transpose(1, 2)
+    v_new_nc = v_new_c.transpose(1, 2).contiguous().transpose(1, 2)
+    assert not k_new_nc.is_contiguous() and k_new_nc.stride(-1) == 1
+    table = torch.arange(num_pages, dtype=torch.int32, device="npu").view(B, max_pages)
+    used = torch.full((B,), s_old, dtype=torch.int32, device="npu")
+
+    kw_table = {"block_table": table} if version == 2 else {"page_table": table}
+    out_ref = fa.flash_attn_with_kvcache(q, k_cache_ref, v_cache_ref, k=k_new_c, v=v_new_c, cache_seqlens=used, **kw_table)
+    out = fa.flash_attn_with_kvcache(q, k_cache, v_cache, k=k_new_nc, v=v_new_nc, cache_seqlens=used, **kw_table)
+
+    torch.testing.assert_close(out, out_ref, rtol=0, atol=0)
+    torch.testing.assert_close(k_cache, k_cache_ref, rtol=0, atol=0)
+    torch.testing.assert_close(v_cache, v_cache_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("version", [2, 3, 4], ids=["fa2", "fa3", "fa4"])
+def test_bwd_seqlen_1_zero_stride_and_large_d128_stride(version):
+    """Backward handles size-1 zero-stride dims and D==128 token stride >= 65536."""
+    fa = _fa_module(version)
+    torch.manual_seed(1103)
+
+    # 1. Size-1 sequence axis with stride == 0 (broadcast/expand).
+    base_q = torch.randn(1, 1, 4, 64, device="npu", dtype=torch.bfloat16)
+    base_k = torch.randn(1, 1, 4, 64, device="npu", dtype=torch.bfloat16)
+    base_v = torch.randn(1, 1, 4, 64, device="npu", dtype=torch.bfloat16)
+    q = base_q.expand(2, 1, 4, 64).detach().requires_grad_(True)
+    k = base_k.expand(2, 1, 4, 64).detach().requires_grad_(True)
+    v = base_v.expand(2, 1, 4, 64).detach().requires_grad_(True)
+    q_c = q.detach().contiguous().requires_grad_(True)
+    k_c = k.detach().contiguous().requires_grad_(True)
+    v_c = v.detach().contiguous().requires_grad_(True)
+    dout = torch.randn(2, 1, 4, 64, device="npu", dtype=torch.bfloat16)
+    out = fa.flash_attn_func(q, k, v, causal=False)
+    out_c = fa.flash_attn_func(q_c, k_c, v_c, causal=False)
+    out.backward(dout)
+    out_c.backward(dout)
+    torch.testing.assert_close(out, out_c, rtol=0, atol=0)
+    torch.testing.assert_close(q.grad, q_c.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(k.grad, k_c.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(v.grad, v_c.grad, rtol=1e-2, atol=1e-2)
+
+    # 2. D == 128 with token stride >= 65536 (would truncate uint16_t in Cube1CopyGmToL1).
+    big_q = torch.randn(1, 32, 260, 128, device="npu", dtype=torch.bfloat16)
+    big_k = torch.randn(1, 32, 260, 128, device="npu", dtype=torch.bfloat16)
+    big_v = torch.randn(1, 32, 260, 128, device="npu", dtype=torch.bfloat16)
+    # Stride along seq dim = 2 * 260 * 128 = 66560 > 65535.
+    q2 = big_q[:, ::2, :4, :].detach().requires_grad_(True)
+    k2 = big_k[:, ::2, :4, :].detach().requires_grad_(True)
+    v2 = big_v[:, ::2, :4, :].detach().requires_grad_(True)
+    assert q2.stride(1) == 66560
+    q2_c = q2.detach().contiguous().requires_grad_(True)
+    k2_c = k2.detach().contiguous().requires_grad_(True)
+    v2_c = v2.detach().contiguous().requires_grad_(True)
+    dout2 = torch.randn(1, 16, 4, 128, device="npu", dtype=torch.bfloat16)
+    out2 = fa.flash_attn_func(q2, k2, v2, causal=True)
+    out2_c = fa.flash_attn_func(q2_c, k2_c, v2_c, causal=True)
+    out2.backward(dout2)
+    out2_c.backward(dout2)
+    torch.testing.assert_close(out2, out2_c, rtol=0, atol=0)
+    torch.testing.assert_close(q2.grad, q2_c.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(k2.grad, k2_c.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(v2.grad, v2_c.grad, rtol=1e-2, atol=1e-2)
+
+
+def test_fa4_direct_varlen_default_layout():
+    """FA4 _flash_attn_forward with cu_seqlens_q and default layout=1 dispatches TND."""
+    import flash_attn_npu_4.flash_attn_npu_interface as fa4_iface
+
+    torch.manual_seed(1207)
+    q = torch.randn(17, 4, 64, device="npu", dtype=torch.bfloat16)
+    k = torch.randn(17, 2, 64, device="npu", dtype=torch.bfloat16)
+    v = torch.randn(17, 2, 64, device="npu", dtype=torch.bfloat16)
+    cu = torch.tensor([0, 6, 17], dtype=torch.int32, device="npu")
+    out_default, lse_default = fa4_iface._flash_attn_forward(
+        q, k, v, cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=11, max_seqlen_k=11, causal=True
+    )
+    out_tnd, lse_tnd = fa4_iface._flash_attn_forward(
+        q, k, v, cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=11, max_seqlen_k=11, causal=True, layout=0
+    )
+    torch.testing.assert_close(out_default, out_tnd, rtol=0, atol=0)
+    torch.testing.assert_close(lse_default, lse_tnd, rtol=0, atol=0)

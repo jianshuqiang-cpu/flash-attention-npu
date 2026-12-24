@@ -404,6 +404,8 @@ std::vector<at::Tensor> mha_fwd_kvcache(
 
     if (out_.has_value()) {
         out = out_.value();
+        TORCH_CHECK(out.dtype() == q_dtype, "Output must have the same dtype as inputs");
+        TORCH_CHECK(out.is_contiguous(), "Output tensor must be contiguous");
     } else {
         out = torch::empty({batch_size, seqlen_q, num_heads, static_cast<int>(vcache_view.size(3))}, q_view.options());
     }
@@ -427,10 +429,14 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     }
     int64_t kvCacheSeqlen = 0;
     int64_t kvNewSeqlen = 0;
+    at::Tensor k_new_view;
+    at::Tensor v_new_view;
     if (appendKV) {
-        auto k_new = k_.value();
-        auto v_new = v_.value();
         TORCH_CHECK(v_.has_value(), "append-KV: v must be provided together with k");
+        k_new_view = k_.value().contiguous();
+        v_new_view = v_.value().contiguous();
+        const auto& k_new = k_new_view;
+        const auto& v_new = v_new_view;
         TORCH_CHECK(seqlens_k_.has_value(),
                     "append-KV requires seqlens_k (cache_seqlens) with the per-batch cached lengths");
         if (paged_KV) {
@@ -476,7 +482,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
         // tiling. The metadata must have been created with matching causal /
         // window_size / softcap / softmax_scale / seqlen-bound arguments.
         const int64_t kvSeqlenBound = paged_KV ? static_cast<int64_t>(max_num_blocks_per_seq) * page_block_size
-                                               : static_cast<int64_t>(kcache.size(1));
+                                               : static_cast<int64_t>(kcache_view.size(1));
         FwdMaskDerivation maskDer =
             DeriveFwdMask(is_causal, window_size_left, window_size_right, seqlen_q, kvSeqlenBound);
         is_causal = maskDer.is_causal;
@@ -697,8 +703,8 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     fwd_args.qDevice = qDevice;
     fwd_args.kDevice = kDevice;
     fwd_args.vDevice = vDevice;
-    fwd_args.kNewDevice = appendKV ? static_cast<uint8_t*>(k_.value().data_ptr()) : nullptr;
-    fwd_args.vNewDevice = appendKV ? static_cast<uint8_t*>(v_.value().data_ptr()) : nullptr;
+    fwd_args.kNewDevice = appendKV ? static_cast<uint8_t*>(k_new_view.data_ptr()) : nullptr;
+    fwd_args.vNewDevice = appendKV ? static_cast<uint8_t*>(v_new_view.data_ptr()) : nullptr;
     fwd_args.maskDevice = maskDevice;
     fwd_args.blockTableDevice = blockTableDevice;
     fwd_args.oDevice = oDevice;
@@ -714,15 +720,17 @@ std::vector<at::Tensor> mha_fwd_kvcache(
                           {"910/FA2/fwd_kvcache",
                            FA_DFX_IN({"q", q}, {"k_cache", kcache}, {"v_cache", vcache}, mask_gpu_tensor,
                                      {"block_table", block_table}, {seqlens_k_ ? "cache_seqlens" : nullptr, seqlens_k},
-                                     {"k", appendKV ? fa_profile::Tensor(k_) : nullptr},
-                                     {"v", appendKV ? fa_profile::Tensor(v_) : nullptr},
+                                     {"k", appendKV ? &k_new_view : nullptr},
+                                     {"v", appendKV ? &v_new_view : nullptr},
                                      {"alibi_slopes", alibi_slopes_}, {"scheduler_metadata", scheduler_metadata_}),
                            FA_DFX_OUT(out, softmaxlse),
                            FA_DFX_ATTRS({"causal", is_causal},
                                         {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
                                         {"softmax_scale", softmax_scale}, {"softcap", softcap},
                                         {"num_splits", fa_profile::When(paged_KV, num_splits)})},
-                          [fwd_args] { launch_fwd(fwd_args); });
+                          [fwd_args, q_view, kcache_view, vcache_view, k_new_view, v_new_view] {
+                              launch_fwd(fwd_args);
+                          });
     return {out, softmaxlse};
 }
 
@@ -777,9 +785,14 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     bool is_local = false;
     NormalizeAttentionWindow(is_causal, seqlen_q, seqlen_k, window_size_left, window_size_right, is_causal, is_local);
 
-    at::Tensor out = (out_.has_value())
-                         ? out_.value()
-                         : torch::empty({batch_size, seqlen_q, num_heads, head_size}, q_view.options());
+    at::Tensor out;
+    if (out_.has_value()) {
+        out = out_.value();
+        TORCH_CHECK(out.dtype() == q_dtype, "Output must have the same dtype as inputs");
+        TORCH_CHECK(out.is_contiguous(), "Output tensor must be contiguous");
+    } else {
+        out = torch::empty({batch_size, seqlen_q, num_heads, head_size}, q_view.options());
+    }
     auto opts = q.options().device(at::kPrivateUse1);
     auto p = torch::empty({0}, opts);
     if (return_softmax) {
@@ -992,7 +1005,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
                                         {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
                                         {"softmax_scale", softmax_scale}, {"softcap", softcap},
                                         {"dropout_p", p_dropout}, {"return_attn_probs", return_softmax})},
-                          [fwd_args] { launch_fwd(fwd_args); });
+                          [fwd_args, q_view, k_view, v_view] { launch_fwd(fwd_args); });
 
     return {out, softmaxlse, p, rng_state};
 }
@@ -1101,7 +1114,14 @@ std::vector<at::Tensor> mha_varlen_fwd(
     NormalizeAttentionWindow(is_causal, max_seqlen_q, max_seqlen_k, window_size_left, window_size_right, is_causal,
                              is_local);
 
-    at::Tensor out = (out_.has_value()) ? out_.value() : torch::empty({T, num_heads, head_size_og}, q_view.options());
+    at::Tensor out;
+    if (out_.has_value()) {
+        out = out_.value();
+        TORCH_CHECK(out.dtype() == q.dtype(), "Output must have the same dtype as inputs");
+        TORCH_CHECK(out.is_contiguous(), "Output tensor must be contiguous");
+    } else {
+        out = torch::empty({T, num_heads, head_size_og}, q_view.options());
+    }
     auto opts = q.options().device(at::kPrivateUse1);
     auto p = torch::empty({0}, opts);
     if (return_softmax) {
@@ -1372,7 +1392,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
              {"causal", is_causal}, {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
              {"softmax_scale", softmax_scale}, {"softcap", softcap}, {"dropout_p", p_dropout},
              {"return_attn_probs", return_softmax}, {"max_seqlen_q", max_seqlen_q}, {"max_seqlen_k", max_seqlen_k})},
-        [fwd_args] { launch_fwd(fwd_args); });
+        [fwd_args, q_view, k_view, v_view] { launch_fwd(fwd_args); });
 
     if constexpr (SaveDropoutMask) {
         return {out, softmaxlse, p, rng_state, drop_mask_npu_tensor};

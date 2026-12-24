@@ -30,7 +30,6 @@
 #include "catlass/layout/layout.hpp"
 
 #include "kernel_common.hpp"
-#include "../common/fwd_batch_offsets.hpp"
 #include "kernel_operator.h"
 #include "tilingdata.h"
 using namespace Catlass;
@@ -706,7 +705,7 @@ class FAInferKernel {
         uint64_t vBOffset = 0;
         uint64_t blockBOffset = 0;
         if constexpr (PAGED_CACHE_FLAG) {
-            blockBOffset = static_cast<uint64_t>(BIdx) * static_cast<uint32_t>(blockTableStride);
+            blockBOffset = static_cast<uint64_t>(BIdx) * blockTableStride;
         } else if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
             if (packedKV != 0U) {
                 const uint64_t kvToken = static_cast<uint64_t>(gActualKvseqlen.GetValue(BIdx));
@@ -760,12 +759,14 @@ class FAInferKernel {
         uint64_t gmOffsetK = kBOffset + static_cast<uint64_t>(kvNIdx) * kvHeadStrideK;
         uint64_t gmOffsetV = vBOffset + static_cast<uint64_t>(kvNIdx) * kvHeadStrideV;
         // newkv are (b, s_new, h_k, d); batch b starts at b * kvNewSeqlen tokens.
-        uint64_t gmOffsetKNew =
-            appendKVFlag ? static_cast<uint64_t>(BIdx) * kvNewSeqlen * strideK + static_cast<uint64_t>(kvNIdx * embed)
-                         : 0;
-        uint64_t gmOffsetVNew =
-            appendKVFlag ? static_cast<uint64_t>(BIdx) * kvNewSeqlen * strideV + static_cast<uint64_t>(kvNIdx * embedV)
-                         : 0;
+        uint64_t gmOffsetKNew = appendKVFlag
+                                    ? static_cast<uint64_t>(BIdx) * kvNewSeqlen * (kvHeads * embed) +
+                                          static_cast<uint64_t>(kvNIdx * embed)
+                                    : 0;
+        uint64_t gmOffsetVNew = appendKVFlag
+                                    ? static_cast<uint64_t>(BIdx) * kvNewSeqlen * (kvHeads * embedV) +
+                                          static_cast<uint64_t>(kvNIdx * embedV)
+                                    : 0;
         uint64_t gmOffsetO = oBOffset + static_cast<uint64_t>(qSBlockIdx * curQSBlockTile) * strideO +
                              static_cast<uint64_t>(qNStartIdx) * oHeadStride;
         uint64_t gmOffsetLse =

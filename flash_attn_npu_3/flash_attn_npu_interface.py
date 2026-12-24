@@ -254,7 +254,7 @@ def _flash_attn_forward(
         native_fwd = flash_attn_npu_3.fwd
         mask_args = ()
 
-    if use_mask_context:
+    if use_mask_context or attn_mask is not None or attn_mask_packed_keep is not None:
         q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
         qv = qv.contiguous() if qv is not None else None
     k_new, v_new = [maybe_contiguous(x) for x in (k_new, v_new)]

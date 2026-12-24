@@ -1056,8 +1056,11 @@ class FAInferKernel {
                 // MLA absorbed: latent half of QK K is the value cache, so QK
                 // source/layout/token stride are PV's; rope tail from rope K.
                 AscendC::GlobalTensor<ElementK> gQKSrcLatent = mlaAbsorbed ? gV[gmOffsetV] : gQKSrc[qkSrcOffset];
-                LayoutK layoutQKSrc = mlaAbsorbed ? layoutKLatent : layoutKTemp;
-                const uint32_t qkStrideKV = mlaAbsorbed ? static_cast<uint32_t>(strideV) : strideK;
+                const uint32_t kSrcStride =
+                    isAppendBlock ? static_cast<uint32_t>(kvHeads * embed) : static_cast<uint32_t>(strideK);
+                LayoutK layoutKSrc(kSrcStride, kvStackLen);
+                LayoutK layoutQKSrc = mlaAbsorbed ? layoutKLatent : layoutKSrc;
+                const uint32_t qkStrideKV = mlaAbsorbed ? static_cast<uint32_t>(strideV) : kSrcStride;
                 // Newkv blocks read the contiguous k_new tensor and write back
                 // into the cache (page-addressed when paged); old blocks read
                 // the cache via the page table.
@@ -1075,8 +1078,8 @@ class FAInferKernel {
                     // One head group per task: keep the upstream single-call
                     // instruction stream (the segment loop costs ~20% here).
                     blockMmadQK(gQ[gmOffsetQ], gQKSrc[qkSrcOffset], gS[gmOffsetS], gBlockTable, layoutQTemp,
-                                layoutKTemp, layOutS, actualBlockShapeQK, kvSIdxLocal, kvSLoopNumTotal, pagedBlockSize,
-                                strideK, doCopyback, gK[gmOffsetK], qkCacheOffset);
+                                layoutKSrc, layOutS, actualBlockShapeQK, kvSIdxLocal, kvSLoopNumTotal, pagedBlockSize,
+                                kSrcStride, doCopyback, gK[gmOffsetK], qkCacheOffset);
                 } else {
                     LayoutQ layoutSegmentQ(segRows, embed);
                     LayoutS layoutSegmentS(segRows, desc.stackSeqTile, stackSeqTilePad);
@@ -1085,8 +1088,8 @@ class FAInferKernel {
                         uint64_t kHeadOffset = static_cast<uint64_t>(seg) * kvHeadStrideK;
                         blockMmadQK(gQ[gmOffsetQ + static_cast<uint64_t>(seg * segN) * qHeadStride],
                                     gQKSrc[qkSrcOffset + kHeadOffset], gS[gmOffsetS + seg * segRows * stackSeqTilePad],
-                                    gBlockTable, layoutSegmentQ, layoutKTemp, layoutSegmentS, segmentShapeQK,
-                                    kvSIdxLocal, kvSLoopNumTotal, pagedBlockSize, strideK, doCopyback,
+                                    gBlockTable, layoutSegmentQ, layoutKSrc, layoutSegmentS, segmentShapeQK,
+                                    kvSIdxLocal, kvSLoopNumTotal, pagedBlockSize, kSrcStride, doCopyback,
                                     gK[gmOffsetK + kHeadOffset], qkCacheOffset, AscendC::GlobalTensor<int32_t>(), 0, 0,
                                     seg * segL1Stride);
                     }
@@ -1199,6 +1202,9 @@ class FAInferKernel {
                 LayoutOTmp layoutOTmp(task.rowNum, embedV, embedRoundV);
 #ifdef __DAV_C220_CUBE__
                 auto gPVSrc = pvDesc.isAppendBlock ? gVNew : gV;
+                const uint32_t vSrcStride =
+                    pvDesc.isAppendBlock ? static_cast<uint32_t>(kvHeads * embedV) : static_cast<uint32_t>(strideV);
+                LayoutV layoutVSrc(kvStackLen, vSrcStride);
                 uint64_t gmOffsetVSrc = pvDesc.isAppendBlock ? task.gmOffsetVNew : task.gmOffsetV;
                 uint32_t kvSLoopNumTotal = task.kvSLoopNumTotal;
                 LayoutP layoutPTemp(task.rowNum, pvDesc.stackSeqTile, stackSeqTilePad);
@@ -1209,16 +1215,16 @@ class FAInferKernel {
                     blockMmadPV.resetBlockStart(pvDesc.kvSIdx, pagedBlockSize);
                     blockMmadPV(gP[gmOffsetP], gPVSrc[gmOffsetVSrc], gOTmp[gmOffsetOTmp],
                                 pvDesc.isAppendBlock ? gBlockTable : gBlockTable[task.blockBOffset], layoutPTemp,
-                                layoutVTemp, layoutOTmp, actualBlockShapePV, pvDesc.kvSIdx, kvSLoopNumTotal,
-                                pagedBlockSize, task.noSkipKvS, strideV, blockStackNum, softmaxReady, pvDesc.doCopyback,
-                                gV[task.gmOffsetV], pvDesc.pvCacheOffset, gBlockTable,
+                                layoutVSrc, layoutOTmp, actualBlockShapePV, pvDesc.kvSIdx, kvSLoopNumTotal,
+                                pagedBlockSize, task.noSkipKvS, vSrcStride, blockStackNum, softmaxReady,
+                                pvDesc.doCopyback, gV[task.gmOffsetV], pvDesc.pvCacheOffset, gBlockTable,
                                 pvDesc.isAppendBlock ? pagedBlockSize : 0U, static_cast<uint32_t>(task.blockBOffset));
                 } else if (task.qNBlockSize <= groupSize) {
                     // One head group per task: single PV call, same stream as before.
                     blockMmadPV(gP[gmOffsetP], gPVSrc[gmOffsetVSrc], gOTmp[gmOffsetOTmp], gBlockTable, layoutPTemp,
-                                layoutVTemp, layoutOTmp, actualBlockShapePV, pvDesc.kvSIdx, kvSLoopNumTotal,
-                                pagedBlockSize, task.noSkipKvS, strideV, blockStackNum, softmaxReady, pvDesc.doCopyback,
-                                gV[task.gmOffsetV], pvDesc.pvCacheOffset);
+                                layoutVSrc, layoutOTmp, actualBlockShapePV, pvDesc.kvSIdx, kvSLoopNumTotal,
+                                pagedBlockSize, task.noSkipKvS, vSrcStride, blockStackNum, softmaxReady,
+                                pvDesc.doCopyback, gV[task.gmOffsetV], pvDesc.pvCacheOffset);
                 } else {
                     // Fused task spanning several KV groups: one PV per group segment.
                     uint32_t pvSegN = AscendC::Std::min(task.qNBlockSize, groupSize);
@@ -1232,8 +1238,8 @@ class FAInferKernel {
                         blockMmadPV(gP[gmOffsetP + seg * pvSegRows * stackSeqTilePad],
                                     gPVSrc[gmOffsetVSrc + vHeadOffset],
                                     gOTmp[gmOffsetOTmp + seg * pvSegRows * embedRoundV], gBlockTable, layoutSegmentP,
-                                    layoutVTemp, layoutSegmentO, segmentShapePV, pvDesc.kvSIdx, kvSLoopNumTotal,
-                                    pagedBlockSize, task.noSkipKvS, strideV, blockStackNum, softmaxReady,
+                                    layoutVSrc, layoutSegmentO, segmentShapePV, pvDesc.kvSIdx, kvSLoopNumTotal,
+                                    pagedBlockSize, task.noSkipKvS, vSrcStride, blockStackNum, softmaxReady,
                                     pvDesc.doCopyback, gV[task.gmOffsetV + vHeadOffset], pvDesc.pvCacheOffset,
                                     AscendC::GlobalTensor<int32_t>(), 0, 0, seg == 0);
                     }
