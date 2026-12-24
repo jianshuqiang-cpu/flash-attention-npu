@@ -342,9 +342,7 @@ std::vector<at::Tensor> mha_fwd(
     at::Tensor workspace_tensor;
     at::Tensor mask_gpu_tensor;
     at::Tensor tiling_gpu_tensor;
-    at::Tensor runtime_gpu_tensor;
     uint8_t* tilingDevice = nullptr;
-    uint8_t* runtimeDevice = nullptr;
     uint8_t* maskDevice = nullptr;
     bool flashDecodeFlag = false;
     bool is_local = false;
@@ -437,19 +435,6 @@ std::vector<at::Tensor> mha_fwd(
     runtimeData.set_keyHeadStride(paged_KV ? static_cast<uint64_t>(k.stride(2)) : 0U);
     runtimeData.set_valueHeadStride(paged_KV ? static_cast<uint64_t>(v.stride(2)) : 0U);
     runtimeData.set_totalQTokens(is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0U);
-    if (use_explicit_metadata) {
-        // Allocate a per-call device runtime buffer; it is written asynchronously
-        // by the AICPU WriteFARuntime kernel below (a synchronous H2D copy is
-        // forbidden during NPU graph capture).
-        runtime_gpu_tensor = at::empty({static_cast<int64_t>(sizeof(FAInferRuntimeData))},
-                                       at::device(at::kPrivateUse1).dtype(at::kByte));
-    } else {
-        at::Tensor runtime_cpu_tensor =
-            at::empty({static_cast<int64_t>(sizeof(FAInferRuntimeData))}, at::device(c10::kCPU).dtype(at::kByte));
-        std::memcpy(runtime_cpu_tensor.data_ptr<uint8_t>(), &runtimeData, sizeof(FAInferRuntimeData));
-        runtime_gpu_tensor = runtime_cpu_tensor.to(at::Device(at::kPrivateUse1));
-    }
-    runtimeDevice = static_cast<uint8_t*>(runtime_gpu_tensor.data_ptr());
 
     if (use_explicit_metadata) {
         auto schedMd = scheduler_metadata_.value();
@@ -489,44 +474,6 @@ std::vector<at::Tensor> mha_fwd(
                 static_cast<uint32_t>(batch_size) * static_cast<uint32_t>(num_heads_k) * qNBlocks * kvSegments;
             launchBlockDim = std::max(1U, std::min(blockDim, tasks));
         }
-
-        // Write the per-call runtime data asynchronously via AICPU so the
-        // explicit-metadata forward stays capture-safe (a synchronous H2D memcpy
-        // is forbidden while an NPU graph is being captured).
-        FARuntimeArgs fwdRuntimeArgs{};
-        fwdRuntimeArgs.runtimeAddr = reinterpret_cast<uint64_t>(runtimeDevice);
-        fwdRuntimeArgs.runtime = runtimeData;
-
-        c10_npu::NPUStream curStream = c10_npu::getCurrentNPUStream();
-        c10_npu::NPUStream rtStream = c10_npu::getNPUStreamFromPool();
-        aclrtStream rtHandle = rtStream.stream(false);
-
-        struct RuntimeEvents {
-            aclrtEvent inputReady = nullptr;
-            aclrtEvent runtimeDone = nullptr;
-        };
-        static thread_local std::unordered_map<c10::DeviceIndex, RuntimeEvents> rtEventsByDevice;
-        RuntimeEvents& rtEvents = rtEventsByDevice[curStream.device_index()];
-        if (rtEvents.inputReady == nullptr) {
-            constexpr uint32_t event_flags = ACL_EVENT_SYNC | ACL_EVENT_CAPTURE_STREAM_PROGRESS;
-            ACL_CHECK(aclrtCreateEventExWithFlag(&rtEvents.inputReady, event_flags));
-            ACL_CHECK(aclrtCreateEventExWithFlag(&rtEvents.runtimeDone, event_flags));
-        }
-
-        fa_profile::RunAiCpu("ascendc_fa_write_runtime",
-                             {"910/FA4/WriteFARuntime", FA_DFX_IN(), FA_DFX_OUT(runtime_gpu_tensor),
-                              FA_DFX_ATTRS({"causal", is_causal},
-                                           {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
-                                           {"softmax_scale", softmax_scale}, {"softcap", softcap})},
-                             [curHandle = aclStream, rtHandle, inputReady = rtEvents.inputReady,
-                              runtimeDone = rtEvents.runtimeDone, fwdRuntimeArgs]() mutable {
-                                 ACL_CHECK(aclrtRecordEvent(inputReady, curHandle));
-                                 ACL_CHECK(aclrtStreamWaitEvent(rtHandle, inputReady));
-                                 fa_aicpu::fa_write_runtime_launch(&fwdRuntimeArgs, sizeof(fwdRuntimeArgs), rtHandle);
-                                 ACL_CHECK(aclrtRecordEvent(runtimeDone, rtHandle));
-                                 ACL_CHECK(aclrtStreamWaitEvent(curHandle, runtimeDone));
-                             });
-        c10_npu::NPUCachingAllocator::recordStream(runtime_gpu_tensor.storage().data_ptr(), rtStream);
     } else {
         at::Tensor tiling_cpu_tensor =
             at::empty({static_cast<int64_t>(sizeof(FAInferStaticTilingData))}, at::device(c10::kCPU).dtype(at::kByte));
@@ -751,7 +698,7 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.kvSeqDevice = kvSeqDevice;
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
-    fwd_args.runtimeDevice = runtimeDevice;
+    fwd_args.runtimeData = runtimeData;
     // Launch the forward kernel through RunOpApiV2, matching the v3 path. The
     // scheduler-metadata task (GetSchedulerMetadataImpl) is also enqueued via
     // RunOpApiV2, so both run through the same ordered task queue: the metadata

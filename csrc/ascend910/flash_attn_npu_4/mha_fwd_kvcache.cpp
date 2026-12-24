@@ -169,7 +169,7 @@ class FAInferKernel {
     __aicore__ inline void operator()(FAIKernelParams const& params)
     {
         __gm__ FAInferStaticTilingData* fATilingData = reinterpret_cast<__gm__ FAInferStaticTilingData*>(params.tiling);
-        __gm__ FAInferRuntimeData* fARuntimeData = reinterpret_cast<__gm__ FAInferRuntimeData*>(params.runtime);
+        const FAInferRuntimeData* fARuntimeData = &params.runtime;
         mm1OutSize = fATilingData->mm1OutSize;
         smOnlineOutSize = fATilingData->smOnlineOutSize;
         mm2OutSize = fATilingData->mm2OutSize;
@@ -1384,7 +1384,7 @@ template <typename InputDtypeQ = half, typename InputDtypeKv = half, typename In
           Epilogue::LseModeT lseMode = Epilogue::LseModeT::NONE, bool HAS_SOFTCAP = false>
 __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask,
                                    GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse, GM_ADDR actualQseqlen,
-                                   GM_ADDR actualKvseqlen, GM_ADDR workspace, GM_ADDR tiling, GM_ADDR runtime,
+                                   GM_ADDR actualKvseqlen, GM_ADDR workspace, GM_ADDR tiling, FAInferRuntimeData runtime,
                                    uint64_t blockTableStride, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv,
                                    int64_t kvSeqlenAllocated, GM_ADDR sink, GM_ADDR qv = nullptr)
 {

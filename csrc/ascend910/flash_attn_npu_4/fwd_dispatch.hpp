@@ -55,7 +55,7 @@ struct FwdLaunchArgs {
     uint8_t* kvSeqDevice;
     uint8_t* workspaceDevice;
     uint8_t* tilingDevice;
-    uint8_t* runtimeDevice;
+    FAInferRuntimeData runtimeData;
     uint8_t* sequsedQDevice;
     uint8_t* sequsedKVDevice;
     uint8_t* sinkDevice; // nullptr disables learnable_sink
