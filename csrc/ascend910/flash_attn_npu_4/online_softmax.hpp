@@ -581,11 +581,9 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
 
         DownCastP(sUbOffset, rowNumCurLoop, columnNumRound);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(pingpongFlag);
-
-        CalcLocalRowSum(sUbOffset, rowNumCurLoopRound, columnNum, columnNumRound, rowOffset);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(pingpongFlag);
-
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(pingpongFlag);
+        // Launch MTE3 store of lpUbTensor immediately so it overlaps with
+        // Vector CalcLocalRowSum (which reads lsUbTensor) and UpdateGlobalRowSum.
         CopyPUbToGm(gOutput, sUbOffset, rowNumCurLoop, columnNumRound, columnNumPad);
         if (syncMode == BufferSyncMode::Masked) {
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
@@ -594,6 +592,9 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         } else {
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(pingpongFlag);
         }
+
+        CalcLocalRowSum(sUbOffset, rowNumCurLoopRound, columnNum, columnNumRound, rowOffset);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(pingpongFlag);
 
         UpdateGlobalRowSum(sUbOffset, rowNumCurLoop, rowNumCurLoopRound, dmUbOffsetCurCycle, stateRowOffset, rowOffset,
                            isFirstStackTile);
