@@ -107,6 +107,11 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
             10 * UB_UINT8_BLOCK_SIZE + 9 * UB_UINT8_VECTOR_SIZE + 5 * REPEAT_SIZE_IN_BYTE;
         constexpr uint32_t DM_UB_TENSOR_OFFSET =
             10 * UB_UINT8_BLOCK_SIZE + 9 * UB_UINT8_VECTOR_SIZE + 8 * REPEAT_SIZE_IN_BYTE;
+        constexpr uint32_t DM_MIN_UB_TENSOR_OFFSET =
+            DM_UB_TENSOR_OFFSET + (2 * MAX_ROW_NUM_SUB_CORE + FLOAT_VECTOR_SIZE) * sizeof(float);
+        static_assert(DM_MIN_UB_TENSOR_OFFSET + TASK_STATE_SLOTS * FLOAT_BLOCK_SIZE * sizeof(float) <=
+                          11 * UB_UINT8_BLOCK_SIZE,
+                      "dmMinUbTensor overflows reserved UB gap");
 
         scaleValue = scaleValue_;
         softcapValue = softcapValue_;
@@ -119,6 +124,7 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
         hmUbTensor = resource.ubBuf.template GetBufferByByte<float>(HM_UB_TENSOR_OFFSET);
         gmUbTensor = resource.ubBuf.template GetBufferByByte<float>(GM_UB_TENSOR_OFFSET);
         dmUbTensor = resource.ubBuf.template GetBufferByByte<float>(DM_UB_TENSOR_OFFSET);
+        dmMinUbTensor = resource.ubBuf.template GetBufferByByte<float>(DM_MIN_UB_TENSOR_OFFSET);
         llUbTensor = resource.ubBuf.template GetBufferByByte<float>(LL_UB_TENSOR_OFFSET);
         tvUbTensor = resource.ubBuf.template GetBufferByByte<float>(TV_UB_TENSOR_OFFSET);
         glUbTensor = resource.ubBuf.template GetBufferByByte<float>(GL_UB_TENSOR_OFFSET);
@@ -401,7 +407,8 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
 
     __aicore__ inline void UpdateGlobalRowMax(uint32_t rowNumCurLoop, uint32_t rowNumCurLoopRound, uint32_t columnNum,
                                               uint32_t columnNumRound, uint32_t dmUbOffsetCurCycle,
-                                              uint32_t stateRowOffset, uint32_t rowOffset, uint32_t isFirstStackTile)
+                                              uint32_t stateRowOffset, uint32_t rowOffset, uint32_t isFirstStackTile,
+                                              uint32_t curStackTileMod, bool isLastRowLoop)
     {
         if (isFirstStackTile) {
             AscendC::DataCopy(hmUbTensor[rowOffset], lmUbTensor[rowOffset],
@@ -436,6 +443,17 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
             // *** dm = exp(dm)
             AscendC::Exp<float, false>(dmUbTensor[dmUbOffsetCurCycle], dmUbTensor[dmUbOffsetCurCycle], (uint64_t)0, 1,
                                        AscendC::UnaryRepeatParams(1, 1, 8, 8));
+            if (rescaleThreshold > 0.0f && isLastRowLoop) {
+                // Reduce all rows of dm for this stack slot into dmMinUbTensor so
+                // RescaleO can skip Brcb+Mul when min(dm) == 1.0f (all rows unchanged).
+                AscendC::PipeBarrier<PIPE_V>();
+                SetVecMask(rowOffset + rowNumCurLoop);
+                AscendC::WholeReduceMin<float, false>(dmMinUbTensor[curStackTileMod * FLOAT_BLOCK_SIZE],
+                                                      dmUbTensor[curStackTileMod * MAX_ROW_NUM_SUB_CORE], 0, 1, 1, 1, 8,
+                                                      AscendC::ReduceOrder::ORDER_ONLY_VALUE);
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(
+                    static_cast<AscendC::TEventID>(EVENT_ID3 + curStackTileMod));
+            }
         }
         AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
         AscendC::PipeBarrier<PIPE_V>();
@@ -572,7 +590,7 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
 
         CalcLocalRowMax(sUbOffset, rowNumCurLoopRound, columnNum, columnNumRound, rowOffset);
         UpdateGlobalRowMax(rowNumCurLoop, rowNumCurLoopRound, columnNum, columnNumRound, dmUbOffsetCurCycle,
-                           stateRowOffset, rowOffset, isFirstStackTile);
+                           stateRowOffset, rowOffset, isFirstStackTile, curStackTileMod, isLastRowLoop);
 
         CalcExp(sUbOffset, rowNumCurLoop, rowNumCurLoopRound, columnNum, columnNumRound, rowOffset);
         if (syncMode == BufferSyncMode::NoMask) {
@@ -819,7 +837,7 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
     float scaleValue;
     float softcapValue;
     // FA4 阈值跳过:当某行新旧 rowmax 的增量(自然对数域,已含 scale)不超过该阈值时,
-    // 保持旧 rowmax 作为平移基准,从而令 correction dm=exp(0)=1,跳过对 gl/O 的 rescale。
+    // 保持旧 rowmax 作为平移基准,从而令 correction dm=exp(0)=1,跳过对 O 的 rescale。
     // <=0 表示关闭该优化,退回逐块更新的原始行为。阈值语义见 op-notes/FAV4.md。
     float rescaleThreshold{0.0f};
 
@@ -834,6 +852,7 @@ class BlockEpilogue<EpilogueAtlasA2OnlineSoftmaxT<LSE_MODE_, float, HAS_SOFTCAP_
     AscendC::LocalTensor<float> hmUbTensor;
     AscendC::LocalTensor<float> gmUbTensor;
     AscendC::LocalTensor<float> dmUbTensor;
+    AscendC::LocalTensor<float> dmMinUbTensor;
     AscendC::LocalTensor<float> llUbTensor;
     AscendC::LocalTensor<float> tvUbTensor;
     AscendC::LocalTensor<float> glUbTensor;

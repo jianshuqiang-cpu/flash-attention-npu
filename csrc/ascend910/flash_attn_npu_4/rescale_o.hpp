@@ -113,7 +113,7 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
     }
 
     template <class Resource>
-    __aicore__ inline void init(Resource& resource)
+    __aicore__ inline void init(Resource& resource, bool enableSkipRescale = false)
     {
         // Allocate UB space
         constexpr uint32_t LO_UB_TENSOR_OFFSET = 6 * UB_UINT8_BLOCK_SIZE;
@@ -127,18 +127,21 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
             10 * UB_UINT8_BLOCK_SIZE + 9 * UB_UINT8_VECTOR_SIZE + 5 * REPEAT_SIZE_IN_BYTE;
         constexpr uint32_t DM_UB_TENSOR_OFFSET =
             10 * UB_UINT8_BLOCK_SIZE + 9 * UB_UINT8_VECTOR_SIZE + 8 * REPEAT_SIZE_IN_BYTE;
+        constexpr uint32_t DM_MIN_UB_TENSOR_OFFSET =
+            DM_UB_TENSOR_OFFSET + (2 * MAX_ROW_NUM_SUB_CORE + FLOAT_VECTOR_SIZE) * sizeof(float);
 
+        enableSkipRescale_ = enableSkipRescale;
         loUbTensor = resource.ubBuf.template GetBufferByByte<float>(LO_UB_TENSOR_OFFSET);
         dmUbTensor = resource.ubBuf.template GetBufferByByte<float>(DM_UB_TENSOR_OFFSET);
+        dmMinUbTensor = resource.ubBuf.template GetBufferByByte<float>(DM_MIN_UB_TENSOR_OFFSET);
         glUbTensor = resource.ubBuf.template GetBufferByByte<float>(GL_UB_TENSOR_OFFSET);
         tvUbTensor = resource.ubBuf.template GetBufferByByte<float>(TV_UB_TENSOR_OFFSET);
         goUbTensor16 = resource.ubBuf.template GetBufferByByte<ElementOutput>(GO_UB_TENSOR_OFFSET);
         goUbTensor32 = resource.ubBuf.template GetBufferByByte<float>(GO_UB_TENSOR_OFFSET);
         hmUbTensor = resource.ubBuf.template GetBufferByByte<float>(HM_UB_TENSOR_OFFSET);
         gmUbTensor = resource.ubBuf.template GetBufferByByte<float>(GM_UB_TENSOR_OFFSET);
-        static_assert(DM_UB_TENSOR_OFFSET + (2 * MAX_ROW_NUM_SUB_CORE + FLOAT_VECTOR_SIZE) * sizeof(float) <=
-                          LSE_STAGING_UB_OFFSET,
-                      "LSE staging overlaps live DM rows");
+        static_assert(DM_MIN_UB_TENSOR_OFFSET + 3 * FLOAT_BLOCK_SIZE * sizeof(float) <= LSE_STAGING_UB_OFFSET,
+                      "LSE staging overlaps dmMinUbTensor");
         lseStagingUbTensor = resource.ubBuf.template GetBufferByByte<float>(LSE_STAGING_UB_OFFSET);
     }
 
@@ -362,7 +365,8 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
                    uint32_t taskStateSlot, uint32_t needRowLoop, uint32_t isLastRowLoop, uint32_t rowOffsetLoop,
                    const SplitKVParams& splitParams, uint32_t rowOffsetCurLoop, int32_t invalidSuffixStartRow,
                    int32_t invalidPrefixEndRow, uint32_t qSeqlen, uint32_t qSBlockIdx, uint32_t rowNum,
-                   uint32_t inRowOffsetThisSubBlock, uint32_t curQNBlockTile, uint32_t oHeadStride)
+                   uint32_t inRowOffsetThisSubBlock, uint32_t curQNBlockTile, uint32_t oHeadStride,
+                   bool skipRescale)
     {
         uint32_t curRowNum = layoutInput.shape(0);
         uint32_t embed = layoutInput.shape(1);
@@ -392,35 +396,39 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID6);
         if (!isFirstStackTile) {
-            AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
-            AscendC::Brcb(tvUbTensor.ReinterpretCast<uint32_t>(),
-                          dmUbTensor[dmUbOffsetCurStackTile].ReinterpretCast<uint32_t>(),
-                          curRowNumRound / FLOAT_BLOCK_SIZE, AscendC::BrcbRepeatParams(1, 8));
-            AscendC::PipeBarrier<PIPE_V>();
+            if (!skipRescale) {
+                AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+                AscendC::Brcb(tvUbTensor.ReinterpretCast<uint32_t>(),
+                              dmUbTensor[dmUbOffsetCurStackTile].ReinterpretCast<uint32_t>(),
+                              curRowNumRound / FLOAT_BLOCK_SIZE, AscendC::BrcbRepeatParams(1, 8));
+                AscendC::PipeBarrier<PIPE_V>();
+            }
             if (needRowLoop) {
                 AscendC::DataCopy(goUbTensor32, gUpdate,
                                   AscendC::DataCopyParams(1, curRowNum * embedRound / FLOAT_BLOCK_SIZE, 0, 0));
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
             }
-            // *** go = go * dm_block
-            for (uint32_t vmul_idx = 0; vmul_idx < embed / FLOAT_VECTOR_SIZE; ++vmul_idx) {
-                AscendC::Mul<float, false>(goUbTensor32[vmul_idx * FLOAT_VECTOR_SIZE],
-                                           goUbTensor32[vmul_idx * FLOAT_VECTOR_SIZE], tvUbTensor, (uint64_t)0,
-                                           curRowNum,
-                                           AscendC::BinaryRepeatParams(1, 1, 0, embedRound / FLOAT_BLOCK_SIZE,
-                                                                       embedRound / FLOAT_BLOCK_SIZE, 1));
+            if (!skipRescale) {
+                // *** go = go * dm_block
+                for (uint32_t vmul_idx = 0; vmul_idx < embed / FLOAT_VECTOR_SIZE; ++vmul_idx) {
+                    AscendC::Mul<float, false>(goUbTensor32[vmul_idx * FLOAT_VECTOR_SIZE],
+                                               goUbTensor32[vmul_idx * FLOAT_VECTOR_SIZE], tvUbTensor, (uint64_t)0,
+                                               curRowNum,
+                                               AscendC::BinaryRepeatParams(1, 1, 0, embedRound / FLOAT_BLOCK_SIZE,
+                                                                           embedRound / FLOAT_BLOCK_SIZE, 1));
+                }
+                if (embed % FLOAT_VECTOR_SIZE > 0) {
+                    SetMask(embed % FLOAT_VECTOR_SIZE);
+                    AscendC::Mul<float, false>(goUbTensor32[embed / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE],
+                                               goUbTensor32[embed / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE], tvUbTensor,
+                                               (uint64_t)0, curRowNum,
+                                               AscendC::BinaryRepeatParams(1, 1, 0, embedRound / FLOAT_BLOCK_SIZE,
+                                                                           embedRound / FLOAT_BLOCK_SIZE, 1));
+                    AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
+                }
+                AscendC::PipeBarrier<PIPE_V>();
             }
-            if (embed % FLOAT_VECTOR_SIZE > 0) {
-                SetMask(embed % FLOAT_VECTOR_SIZE);
-                AscendC::Mul<float, false>(goUbTensor32[embed / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE],
-                                           goUbTensor32[embed / FLOAT_VECTOR_SIZE * FLOAT_VECTOR_SIZE], tvUbTensor,
-                                           (uint64_t)0, curRowNum,
-                                           AscendC::BinaryRepeatParams(1, 1, 0, embedRound / FLOAT_BLOCK_SIZE,
-                                                                       embedRound / FLOAT_BLOCK_SIZE, 1));
-                AscendC::SetVectorMask<int8_t>((uint64_t)-1, (uint64_t)-1);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             // *** go = lo + go
             AscendC::Add<float, false>(goUbTensor32, goUbTensor32, loUbTensor, (uint64_t)0,
@@ -833,6 +841,7 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
             const uint32_t rowLoop = taskPlan.rowLoop;
             const uint32_t needRowLoop = taskPlan.needRowLoop;
 
+            bool skipRescale = false;
             // The rows of each cycle consist of multiple heads with several tokens.
             // There are several integral heads, one prologue head, one epilogue head.
             uint32_t qSRemian = qSThisSubBlock;
@@ -867,13 +876,18 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
 
                 if (rowLoopIdx == 0) {
                     Arch::CrossCoreWaitFlag(pvReady);
+                    if (enableSkipRescale_ && !isFirstStackTile) {
+                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(
+                            static_cast<AscendC::TEventID>(EVENT_ID3 + curStackTileMod));
+                        skipRescale = (dmMinUbTensor.GetValue(curStackTileMod * FLOAT_BLOCK_SIZE) == 1.0f);
+                    }
                 }
                 SubCoreCompute(gOutputCurLoop, gInputCurLoop, gUpdateCurLoop, gLseThisSubBlock, layoutOutputCurLoop,
                                layoutInputCurLoop, layoutUpdateCurLoop, layoutOutLseThisSubBlock, qNThisSubBlock,
                                qSThisSubBlock, inRowActualThisSubBlock, isFirstStackTile, isLastStackTile,
                                curStackTileMod, taskStateSlot, needRowLoop, (rowLoopIdx == rowLoop - 1U), rowOffsetLoop,
                                blockParams, rowOffsetCurLoop, invalidSuffixStartRow, invalidPrefixEndRow, qSeqlen,
-                               qSBlockIdx, rowNum, inRowOffsetThisSubBlock, curQNBlockTile, oHeadStride);
+                               qSBlockIdx, rowNum, inRowOffsetThisSubBlock, curQNBlockTile, oHeadStride, skipRescale);
             }
         }
     }
@@ -881,6 +895,7 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
   private:
     AscendC::LocalTensor<float> loUbTensor;
     AscendC::LocalTensor<float> dmUbTensor;
+    AscendC::LocalTensor<float> dmMinUbTensor;
     AscendC::LocalTensor<float> hmUbTensor;
     AscendC::LocalTensor<float> glUbTensor;
     AscendC::LocalTensor<float> tvUbTensor;
@@ -888,6 +903,7 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
     AscendC::LocalTensor<float> goUbTensor32;
     AscendC::LocalTensor<float> gmUbTensor;
     AscendC::LocalTensor<float> lseStagingUbTensor;
+    bool enableSkipRescale_ = false;
     bool hasSink_ = false;
     bool applySink_ = false;
     uint32_t qNStartIdx_ = 0;

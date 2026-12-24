@@ -194,7 +194,6 @@ class FAInferKernel {
         scaleValue = fARuntimeData->scaleValue;
         softcapValue = fARuntimeData->softcapValue;
         maxQSeqlen = fATilingData->maxQSeqlen;
-        const uint32_t maxKvSeqlen = fATilingData->maxKvSeqlen;
         mlaDecodePerf = fATilingData->mlaDecodePerf != 0U;
         kvStackLen = mlaDecodePerf ? MlaDecodePerf::kKvStackLen : MAX_KV_STACK_LEN;
         // BNSD only: allocated per-head KV plane length (k.size(2)); 0 otherwise.
@@ -364,7 +363,7 @@ class FAInferKernel {
         if constexpr (MASK_TYPE == FaiKenel::MaskType::MASK_SWA) {
             epilogueOnlineSoftmax.InitArithMask(resource);
         }
-        epilogueRescaleO.init(resource);
+        epilogueRescaleO.init(resource, rescaleThreshold > 0.0f);
 
         coreIdx = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
 #endif
