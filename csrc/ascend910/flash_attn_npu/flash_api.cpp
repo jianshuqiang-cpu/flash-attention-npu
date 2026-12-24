@@ -1535,7 +1535,9 @@ mha_varlen_bwd(const at::Tensor& dout,         // total_q x num_heads x head_siz
             .transpose(1, 2)
             .contiguous();
     };
-    if (is_local || requires_general_dropout || !supportedOptDim || unequalCausalPrefixes) {
+    const bool hasNonContiguousInput = !q.is_contiguous() || !k.is_contiguous() || !v.is_contiguous() ||
+                                       !out.is_contiguous() || !dout.is_contiguous();
+    if (is_local || requires_general_dropout || !supportedOptDim || unequalCausalPrefixes || hasNonContiguousInput) {
         auto result = launch_fag_general(
             dout, q, k, v, out, softmax_lse, dq, dk, dv, seqlens_q, seqlens_k, max_seqlen_q, max_seqlen_k,
             softmax_scale, softcap, local_is_causal, local_window_size_left, local_window_size_right, deterministic,

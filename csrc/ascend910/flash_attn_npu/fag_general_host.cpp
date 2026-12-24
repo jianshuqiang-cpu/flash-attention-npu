@@ -1,6 +1,7 @@
 // Copyright (c) 2026, Minghua Shen.
 
 #include "../../profiling/fa_dispatch_profile.hpp"
+#include "../common/fwd_tensor_view.hpp"
 #include "fag_general_host.hpp"
 #include "drop_mask_compact_host.hpp"
 #include "../attention_window.h"
@@ -186,6 +187,18 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
                                q_headdim, v_headdim, max_seqlen_q, max_seqlen_k, fagInfo.scaleValue, softcap, p_dropout,
                                fagInfo.maskType, window_size_left, window_size_right, deterministic,
                                alibi_slopes_batch_stride, blockDim, aivNum, ubSize, compactDropMask);
+    at::Tensor q_v = PrepareFwdTensor(q);
+    at::Tensor k_v = PrepareFwdTensor(k);
+    at::Tensor v_v = PrepareFwdTensor(v);
+    at::Tensor out_v = PrepareFwdTensor(out);
+    at::Tensor dout_v = PrepareFwdTensor(dout);
+    const bool allContiguous = q_v.is_contiguous() && k_v.is_contiguous() && v_v.is_contiguous() &&
+                               out_v.is_contiguous() && dout_v.is_contiguous();
+    const bool useTilingCache = uniformPrefixes && allContiguous;
+    auto tensor_strides = [is_varlen_q](const at::Tensor& tensor) {
+        return FagTensorStrides{is_varlen_q ? 0 : tensor.stride(0), tensor.stride(is_varlen_q ? 0 : 1),
+                                tensor.stride(is_varlen_q ? 1 : 2)};
+    };
     struct Entry {
         decltype(key) key;
         at::Tensor tensor;
@@ -194,7 +207,7 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
     static thread_local std::deque<Entry> tilingCache;
     at::Tensor tiling_gpu_tensor;
     uint64_t workspaceSize = 0;
-    if (uniformPrefixes) {
+    if (useTilingCache) {
         for (const auto& entry : tilingCache) {
             if (entry.key == key) {
                 tiling_gpu_tensor = entry.tensor;
@@ -235,13 +248,15 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
         fagTilingData.dropMaskMaxK = max_seqlen_k;
         fagTilingData.dropMaskCompact = compactDropMask ? 1U : 0U;
         fagTilingData.dropMaskMetaOffset = fagTilingData.workspaceSize;
+        fagTilingData.inputStrides = {tensor_strides(q_v),  tensor_strides(k_v),   tensor_strides(v_v),
+                                      tensor_strides(dout_v), tensor_strides(out_v), 1};
         fagTilingData.actualSeqQlen.clear();
         fagTilingData.actualSeqKvlen.clear();
         auto tiling_cpu_tensor = at::empty({static_cast<long>(tilingSize)}, at::device(c10::kCPU).dtype(at::kByte));
         std::memcpy(tiling_cpu_tensor.data_ptr<uint8_t>(), &fagTilingData, sizeof(FAGTilingData));
         tiling_gpu_tensor = tiling_cpu_tensor.to(q.device());
         workspaceSize = static_cast<uint64_t>(fagTilingData.workspaceSize);
-        if (uniformPrefixes) {
+        if (useTilingCache) {
             if (tilingCache.size() == 32)
                 tilingCache.pop_front();
             tilingCache.push_back({key, tiling_gpu_tensor, workspaceSize});
@@ -266,19 +281,14 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
     uint64_t fftsAddr{0};
     uint32_t fftsLen{0};
     rtGetC2cCtrlAddr(&fftsAddr, &fftsLen);
-    at::Tensor q_c = q.is_contiguous() ? q : q.contiguous();
-    at::Tensor k_c = k.is_contiguous() ? k : k.contiguous();
-    at::Tensor v_c = v.is_contiguous() ? v : v.contiguous();
-    at::Tensor out_c = out.is_contiguous() ? out : out.contiguous();
-    at::Tensor dout_c = dout.is_contiguous() ? dout : dout.contiguous();
     at::Tensor dq_c = dq.is_contiguous() ? dq : at::empty(dq.sizes(), dq.options());
     at::Tensor dk_c = dk.is_contiguous() ? dk : at::empty(dk.sizes(), dk.options());
     at::Tensor dv_c = dv.is_contiguous() ? dv : at::empty(dv.sizes(), dv.options());
-    auto qDevice = static_cast<uint8_t*>(const_cast<void*>(q_c.data_ptr()));
-    auto kDevice = static_cast<uint8_t*>(const_cast<void*>(k_c.data_ptr()));
-    auto vDevice = static_cast<uint8_t*>(const_cast<void*>(v_c.data_ptr()));
-    auto outDevice = static_cast<uint8_t*>(const_cast<void*>(out_c.data_ptr()));
-    auto dOutDevice = static_cast<uint8_t*>(const_cast<void*>(dout_c.data_ptr()));
+    auto qDevice = static_cast<uint8_t*>(const_cast<void*>(q_v.data_ptr()));
+    auto kDevice = static_cast<uint8_t*>(const_cast<void*>(k_v.data_ptr()));
+    auto vDevice = static_cast<uint8_t*>(const_cast<void*>(v_v.data_ptr()));
+    auto outDevice = static_cast<uint8_t*>(const_cast<void*>(out_v.data_ptr()));
+    auto dOutDevice = static_cast<uint8_t*>(const_cast<void*>(dout_v.data_ptr()));
     uint8_t* attenMaskDevice = nullptr;
     if (mask_gpu_tensor.defined()) {
         attenMaskDevice = static_cast<uint8_t*>(const_cast<void*>(mask_gpu_tensor.data_ptr()));
@@ -373,7 +383,7 @@ launch_fag_general(const at::Tensor& dout, const at::Tensor& q, const at::Tensor
     gen_args.tilingDevice = tilingDevice;
 
     fa_profile::RunDispatch(aclStream, blockDim,
-                            FA_DFX_IN(dout_c, q_c, k_c, v_c, out_c, mask_gpu_tensor, softmax_lse_kernel,
+                            FA_DFX_IN(dout_v, q_v, k_v, v_v, out_v, mask_gpu_tensor, softmax_lse_kernel,
                                       seqlenq_gpu_tensor, seqlenk_gpu_tensor, drop_mask_npu_tensor, alibi_slopes),
                             FA_DFX_OUT(dq_c, dk_c, dv_c), [&] {
                                 if (is_varlen_q) {

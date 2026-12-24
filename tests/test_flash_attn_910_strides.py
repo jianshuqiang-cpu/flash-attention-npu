@@ -237,3 +237,109 @@ def test_npugraph_strides_no_d2h(version, paged):
             torch.testing.assert_close(res[0], expected[0], rtol=0, atol=0)
             torch.testing.assert_close(res[1], expected[1], rtol=0, atol=0)
         assert torch.equal(metadata, before)
+
+
+@pytest.mark.parametrize("version", [2, 3, 4], ids=["fa2", "fa3", "fa4"])
+@pytest.mark.parametrize("layout", ("bnsd", "strided_gap"))
+def test_non_metadata_dense_strided_no_d2h(version, layout, monkeypatch):
+    """Non-metadata dense strided forward must not trigger any Python or extra C++ D2H."""
+    import glob
+    import json
+    import os
+    import shutil
+    import tempfile
+
+    fa = _fa_module(version)
+    torch.manual_seed(401)
+    q = torch.randn(2, 64, 8, 128, device="npu", dtype=torch.bfloat16)
+    k = torch.randn(2, 64, 4, 128, device="npu", dtype=torch.bfloat16)
+    v = torch.randn(2, 64, 4, 128, device="npu", dtype=torch.bfloat16)
+    if layout == "bnsd":
+        q_in = q.transpose(1, 2).contiguous().transpose(1, 2)
+        k_in = k.transpose(1, 2).contiguous().transpose(1, 2)
+        v_in = v.transpose(1, 2).contiguous().transpose(1, 2)
+    else:
+        q_base = torch.randn(5, 130, 17, 128, device="npu", dtype=torch.bfloat16)
+        k_base = torch.randn(5, 130, 9, 128, device="npu", dtype=torch.bfloat16)
+        v_base = torch.randn(5, 130, 9, 128, device="npu", dtype=torch.bfloat16)
+        q_in = q_base[1::2, 1:129:2, 1:17:2, :]
+        k_in = k_base[1::2, 1:129:2, 1:9:2, :]
+        v_in = v_base[1::2, 1:129:2, 1:9:2, :]
+
+    q_c, k_c, v_c = q_in.contiguous(), k_in.contiguous(), v_in.contiguous()
+
+    # Warmup outside profiler and guard.
+    ref_out = fa.flash_attn_func(q_c, k_c, v_c, causal=True)
+    fa.flash_attn_func(q_in, k_in, v_in, causal=True)
+    torch.npu.synchronize()
+
+    # 1. Guard Python-level D2H triggers (.item() / .cpu() / .tolist()).
+    def _forbid(*args, **kwargs):
+        raise AssertionError("Unexpected Python D2H call during non-metadata forward")
+
+    monkeypatch.setattr(torch.Tensor, "item", _forbid)
+    monkeypatch.setattr(torch.Tensor, "cpu", _forbid)
+    monkeypatch.setattr(torch.Tensor, "tolist", _forbid)
+
+    def _count_syncs(fn):
+        tmpdir = tempfile.mkdtemp(prefix="fa910_nonmeta_d2h_")
+        try:
+            cfg = torch_npu.profiler._ExperimentalConfig(
+                profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+            )
+            with torch_npu.profiler.profile(
+                activities=[torch_npu.profiler.ProfilerActivity.CPU, torch_npu.profiler.ProfilerActivity.NPU],
+                on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(tmpdir),
+                experimental_config=cfg,
+            ):
+                res = fn()
+            torch.npu.synchronize()
+            traces = glob.glob(os.path.join(tmpdir, "**", "trace_view.json"), recursive=True)
+            assert traces, "Expected profiler trace_view.json"
+            events = json.loads(open(traces[0]).read())
+            syncs = sum(1 for e in events if "aclrtSynchronizeStream" in str(e.get("name", "")))
+            return res, syncs
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    # 2. Strided/BNSD non-metadata forward must add zero stream syncs vs contiguous BSND.
+    _, base_syncs = _count_syncs(lambda: fa.flash_attn_func(q_c, k_c, v_c, causal=True))
+    out, strided_syncs = _count_syncs(lambda: fa.flash_attn_func(q_in, k_in, v_in, causal=True))
+    assert strided_syncs <= base_syncs, (
+        f"Strided fa{version}/{layout} triggered extra stream syncs (D2H): {strided_syncs} > {base_syncs}"
+    )
+
+    monkeypatch.undo()
+    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("version", [2, 3, 4], ids=["fa2", "fa3", "fa4"])
+@pytest.mark.parametrize("causal", [False, True])
+def test_varlen_strided_autograd(version, causal):
+    """Varlen TND forward+backward with non-contiguous outer strides & storage_offset."""
+    fa = _fa_module(version)
+    torch.manual_seed(913)
+    cu_q = torch.tensor([0, 19, 43], dtype=torch.int32, device="npu")
+    cu_k = torch.tensor([0, 27, 64], dtype=torch.int32, device="npu")
+    q_base = torch.randn(90, 9, 64, device="npu", dtype=torch.bfloat16)
+    k_base = torch.randn(132, 5, 64, device="npu", dtype=torch.bfloat16)
+    v_base = torch.randn(132, 5, 64, device="npu", dtype=torch.bfloat16)
+    q = q_base[2:88:2, 1:9:2, :].detach().requires_grad_(True)
+    k = k_base[2:130:2, 1:5:2, :].detach().requires_grad_(True)
+    v = v_base[2:130:2, 1:5:2, :].detach().requires_grad_(True)
+    dout = torch.randn(43, 4, 64, device="npu", dtype=torch.bfloat16)
+
+    q_c = q.detach().contiguous().requires_grad_(True)
+    k_c = k.detach().contiguous().requires_grad_(True)
+    v_c = v.detach().contiguous().requires_grad_(True)
+
+    kw = dict(cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, max_seqlen_q=24, max_seqlen_k=37, causal=causal)
+    out = fa.flash_attn_varlen_func(q, k, v, **kw)
+    out_c = fa.flash_attn_varlen_func(q_c, k_c, v_c, **kw)
+    out.backward(dout)
+    out_c.backward(dout)
+
+    torch.testing.assert_close(out, out_c, rtol=0, atol=0)
+    torch.testing.assert_close(q.grad, q_c.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(k.grad, k_c.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(v.grad, v_c.grad, rtol=1e-2, atol=1e-2)
