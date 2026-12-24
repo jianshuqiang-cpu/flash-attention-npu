@@ -582,8 +582,25 @@ class FAInferKernel {
                 uint32_t fusedHeadTile = 0;
                 if (fusedTask) {
                     if (taskIdxCurBatch < fusedShape.normTasks) {
-                        qSBlockIdxCur = taskIdxCurBatch / fusedShape.normHeadBlocks;
-                        qNBlockIdxCur = taskIdxCurBatch % fusedShape.normHeadBlocks;
+                        if constexpr (MASK_TYPE == FaiKenel::MaskType::NO_MASK) {
+                            // Head-outer order keeps all cores sharing one KV head in L2 when
+                            // a batch's full KV working set exceeds L2 (>128 MiB) and there
+                            // are enough Q blocks to saturate all cores on a single head.
+                            const bool headOuterL2 =
+                                (static_cast<uint64_t>(kvHeads) * kvSeqlenCur * (embed + embedV) * 2ULL >
+                                 (128ULL << 20)) &&
+                                (fusedShape.normQBlocks >= taskCoreNum);
+                            if (headOuterL2) {
+                                qNBlockIdxCur = taskIdxCurBatch / fusedShape.normQBlocks;
+                                qSBlockIdxCur = taskIdxCurBatch % fusedShape.normQBlocks;
+                            } else {
+                                qSBlockIdxCur = taskIdxCurBatch / fusedShape.normHeadBlocks;
+                                qNBlockIdxCur = taskIdxCurBatch % fusedShape.normHeadBlocks;
+                            }
+                        } else {
+                            qSBlockIdxCur = taskIdxCurBatch / fusedShape.normHeadBlocks;
+                            qNBlockIdxCur = taskIdxCurBatch % fusedShape.normHeadBlocks;
+                        }
                         fusedHeadTile = fusedShape.normHeadTile;
                     } else {
                         qSBlockIdxCur = fusedShape.normQBlocks;
