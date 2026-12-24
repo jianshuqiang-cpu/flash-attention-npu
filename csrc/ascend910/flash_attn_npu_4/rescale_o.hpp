@@ -612,40 +612,63 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
         AscendC::LocalTensor<float> oldMax = loUbTensor[MAX_ROW_NUM_SUB_CORE];
         AscendC::LocalTensor<float> scale = loUbTensor[MAX_ROW_NUM_SUB_CORE * 2];
 
-        for (uint32_t row = 0; row < curRowNum; ++row) {
-            uint32_t head = qNStartIdx_;
-            if (qNBlockSize_ > 1U) {
-                uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
-                uint32_t subBlockNum = AscendC::GetSubBlockNum();
-                uint32_t qNSplit = qNBlockSize_ / subBlockNum;
-                uint32_t headInSub = (rowOffsetLoop + row) / qSThisSubBlock;
-                head = qNStartIdx_ + subBlockIdx * qNSplit + headInSub;
+        if (qNBlockSize_ <= 1U) {
+            // Single head: one GM read + vector Duplicate (zero scalar loop / S_V stall).
+            const float sinkVal = AscendC::ToFloat(gSink_.GetValue(qNStartIdx_));
+            AscendC::Duplicate<float>(sinkRows, sinkVal, aligned);
+        } else {
+            // Ensure prior PIPE_V consumers of loUbTensor finish before PIPE_S writes sinkRows.
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            const uint32_t subBlockIdx = AscendC::GetSubBlockIdx();
+            const uint32_t subBlockNum = AscendC::GetSubBlockNum();
+            const uint32_t qNSplit = qNBlockSize_ / subBlockNum;
+            const uint32_t baseHead = qNStartIdx_ + subBlockIdx * qNSplit;
+            uint32_t row = 0U;
+            while (row < curRowNum) {
+                const uint32_t absRow = rowOffsetLoop + row;
+                const uint32_t headInSub = absRow / qSThisSubBlock;
+                const uint32_t tokenInHead = absRow % qSThisSubBlock;
+                const uint32_t span = AscendC::Std::min(curRowNum - row, qSThisSubBlock - tokenInHead);
+                const float sinkVal = AscendC::ToFloat(gSink_.GetValue(baseHead + headInSub));
+                for (uint32_t k = 0U; k < span; ++k) {
+                    sinkRows.SetValue(row + k, sinkVal);
+                }
+                row += span;
             }
-            sinkRows.SetValue(row, AscendC::ToFloat(gSink_.GetValue(head)));
+            for (uint32_t r = curRowNum; r < aligned; ++r) {
+                sinkRows.SetValue(r, 0.0f);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
         }
-        for (uint32_t row = curRowNum; row < aligned; ++row) {
-            sinkRows.SetValue(row, 0.0f);
-            scale.SetValue(row, 1.0f);
+        if (curRowNum < aligned) {
+            AscendC::Duplicate<float>(scale, 1.0f, aligned);
         }
-        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::PipeBarrier<PIPE_V>();
 
         for (uint32_t off = 0; off < curRowNum; off += FLOAT_VECTOR_SIZE) {
             uint32_t n = AscendC::Std::min(FLOAT_VECTOR_SIZE, curRowNum - off);
             SetMask(static_cast<int32_t>(n));
             AscendC::Adds<float, false>(oldMax[off], gmUbTensor[stateRowOffset + off], 0.0f, (uint64_t)0, 1,
                                         AscendC::UnaryRepeatParams(1, 1, 8, 8));
+            AscendC::PipeBarrier<PIPE_V>();
             AscendC::Max<float, false>(gmUbTensor[stateRowOffset + off], oldMax[off], sinkRows[off], (uint64_t)0, 1,
                                        AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            AscendC::PipeBarrier<PIPE_V>();
             AscendC::Sub<float, false>(scale[off], oldMax[off], gmUbTensor[stateRowOffset + off], (uint64_t)0, 1,
                                        AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            AscendC::PipeBarrier<PIPE_V>();
             AscendC::Exp<float, false>(scale[off], scale[off], (uint64_t)0, 1, AscendC::UnaryRepeatParams(1, 1, 8, 8));
+            AscendC::PipeBarrier<PIPE_V>();
             AscendC::Mul<float, false>(glUbTensor[stateRowOffset + off], glUbTensor[stateRowOffset + off], scale[off],
                                        (uint64_t)0, 1, AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             AscendC::Sub<float, false>(sinkRows[off], sinkRows[off], gmUbTensor[stateRowOffset + off], (uint64_t)0, 1,
                                        AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+            AscendC::PipeBarrier<PIPE_V>();
             AscendC::Exp<float, false>(sinkRows[off], sinkRows[off], (uint64_t)0, 1,
                                        AscendC::UnaryRepeatParams(1, 1, 8, 8));
+            AscendC::PipeBarrier<PIPE_V>();
             AscendC::Add<float, false>(glUbTensor[stateRowOffset + off], glUbTensor[stateRowOffset + off],
                                        sinkRows[off], (uint64_t)0, 1, AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
             AscendC::PipeBarrier<PIPE_V>();
