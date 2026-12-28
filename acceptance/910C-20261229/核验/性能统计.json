@@ -1,0 +1,138 @@
+{
+ "cases": 6480,
+ "ops": 25920,
+ "samples": 95652,
+ "cases_recollected": 582,
+ "ops_recollected": 2328,
+ "samples_recollected": 7920,
+ "new_long": 816,
+ "new_short": 1512,
+ "long_coverage": 0.9918855123690744,
+ "old_mbu_above_one": 393,
+ "mbu_above_one": 341,
+ "mbu_above_one_cases": 167,
+ "max_mbu": 1.504308357555018,
+ "max_mfu": 0.6614511303451858,
+ "frequency_sampled": 1234,
+ "under1800": 65,
+ "under1800_cases": 37,
+ "min_mhz": 1650,
+ "max_raw": 1.0000003357571563,
+ "counter_pairs": 123,
+ "counter_cases": 71,
+ "counter_still_above": 81,
+ "counter_still_max": 1.0000002826427097,
+ "counter_min_coverage": 0.9838703446956236,
+ "cache_pairs": 796,
+ "cache_cases": 199,
+ "focus_warm_above": 311,
+ "focus_touch_above": 302,
+ "focus_scan_above": 0,
+ "scan_median": 0.5096755106857178,
+ "scan_ratio": 1.8413637248329406,
+ "scan_lower_hits": 341,
+ "scan_slower": 341,
+ "warm_median": 0.9999934280737157,
+ "touch_median": 0.9999943700984669,
+ "touch_ratio": 1.0039148902851998,
+ "top_type": {
+  "MTE2": 8200,
+  "Scalar": 17135,
+  "Vector": 343,
+  "Vector / Scalar": 23,
+  "Fixpipe": 184,
+  "Scalar / MTE2": 34,
+  "MTE2 / Fixpipe": 1
+ },
+ "by_version": {
+  "FA2": {
+   "Compute Bound": 0,
+   "Memory Bound": 563,
+   "latency bound:compute caused": 4283,
+   "latency bound:memory caused": 1525,
+   "latency bound:pipeline caused": 109
+  },
+  "FA3": {
+   "Compute Bound": 0,
+   "Memory Bound": 499,
+   "latency bound:compute caused": 4083,
+   "latency bound:memory caused": 1504,
+   "latency bound:pipeline caused": 394
+  },
+  "FA4": {
+   "Compute Bound": 0,
+   "Memory Bound": 632,
+   "latency bound:compute caused": 4209,
+   "latency bound:memory caused": 1449,
+   "latency bound:pipeline caused": 190
+  },
+  "FIA": {
+   "Compute Bound": 0,
+   "Memory Bound": 461,
+   "latency bound:compute caused": 320,
+   "latency bound:memory caused": 859,
+   "latency bound:pipeline caused": 720
+  },
+  "FAS": {
+   "Compute Bound": 0,
+   "Memory Bound": 0,
+   "latency bound:compute caused": 2168,
+   "latency bound:memory caused": 1621,
+   "latency bound:pipeline caused": 331
+  }
+ },
+ "read_count": 796,
+ "read_over": 0,
+ "read_max_mbu": 0.9358632620374046,
+ "read_speedup": {
+  "FA2": 1.0258521163616996,
+  "FA3": 0.9899966751797872,
+  "FA4": 1.0266452868622038
+ },
+ "roofline": {
+  "Compute Bound": 0,
+  "Memory Bound": 2155,
+  "latency bound:compute caused": 15063,
+  "latency bound:memory caused": 6958,
+  "latency bound:pipeline caused": 1744
+ },
+ "fa_total": {
+  "Compute Bound": 0,
+  "Memory Bound": 1694,
+  "latency bound:compute caused": 12575,
+  "latency bound:memory caused": 4478,
+  "latency bound:pipeline caused": 693
+ },
+ "ref_total": {
+  "Compute Bound": 0,
+  "Memory Bound": 461,
+  "latency bound:compute caused": 2488,
+  "latency bound:memory caused": 2480,
+  "latency bound:pipeline caused": 1051
+ },
+ "refined": {
+  "80% 边界": 11,
+  "跨类并列": 32
+ },
+ "read_bound": {
+  "Compute Bound": 0,
+  "Memory Bound": 95,
+  "latency bound:compute caused": 495,
+  "latency bound:memory caused": 157,
+  "latency bound:pipeline caused": 49
+ },
+ "read_refined": 1,
+ "counter_bound": {
+  "Compute Bound": 0,
+  "Memory Bound": 0,
+  "latency bound:compute caused": 123,
+  "latency bound:memory caused": 0,
+  "latency bound:pipeline caused": 0
+ },
+ "source_archive_sha256": "7aa631f07730b0f9c515b9be3e27224f943882581a608f43290bdb6f9373d5d5",
+ "guide": "https://www.hiascend.com/en-sg/document/detail/en/CANNCommunityEdition/910/devaids/optool/docs/en/user_guide/msopprof_user_guide.md",
+ "classification": "Workload Roofline using existing main-kernel duration, effective FLOPs, logical bytes and pipeline fractions, with prior same-task time data for rounding boundaries.",
+ "threshold": 0.8,
+ "peak_tflops": 353.8944,
+ "bandwidth_gbs": 1600
+}
