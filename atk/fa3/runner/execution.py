@@ -118,8 +118,7 @@ def execute(context):
             return x.transpose(1, 2).contiguous().to("npu").transpose(1, 2)
         return x.to("npu").requires_grad_(s["backward"])
 
-    if s["backward"] and is_ascend950():
-        context["fa3_950"] = True
+    context["fa3_950"] = is_ascend950()
 
     q, k, v = [operand(context[name]) for name in ("q", "k", "v")]
     kwargs = dict(
@@ -156,6 +155,8 @@ def execute(context):
                 q, k, v, cuq, cuk, s["max_q"], s["max_k"], **(kwargs | extra)
             )
     else:
+        if s["num_splits"] > 1:
+            context["cube_cores"] = int(torch.npu.get_device_properties(q.device).cube_core_num)
         lengths = s["old_lengths"] if s["append"] else effective_k_lengths(s)
         context["resolved_cache_lengths"] = list(lengths)
         gpu_lengths = torch.tensor(lengths, dtype=torch.int32, device="npu")

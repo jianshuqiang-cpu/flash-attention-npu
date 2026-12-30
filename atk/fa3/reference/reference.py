@@ -9,6 +9,9 @@ matrix products and GQA reductions in FP32. No operator code is imported.
 """
 
 from __future__ import annotations
+
+import math
+
 import torch
 
 
@@ -20,26 +23,23 @@ def effective_k_lengths(s):
     return list(s["k_lengths"])
 
 
-def _attention_parts(q, k, v, s, slopes, drop_mask, low):
+def _masked_scores(q, k, s, slopes, dtype):
     nq, h, d = q.shape
     nk, hk, _ = k.shape
-    dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[s["dtype"]] if low else torch.float64
-    q, k, v = [x.to(dtype).transpose(0, 1) for x in (q, k, v)]
-    if nq == 0 or nk == 0:
-        z = (q.sum() + k.sum() + v.sum()) * 0
-        out = torch.zeros((nq, h, d), dtype=dtype) + z
-        p = torch.zeros((h, nq, nk), dtype=dtype)
-        return (
-            out,
-            torch.full((h, nq), float("inf"), dtype=torch.float32 if low else torch.float64),
-            p,
-            p,
-        )
+    q, k = (x.to(dtype).transpose(0, 1) for x in (q, k))
     scale = torch.tensor(d**-0.5 if s["softmax_scale"] is None else s["softmax_scale"], dtype=dtype)
     group = h // hk
     qr = q.reshape(hk, group, nq, d)
     kr = k.unsqueeze(1).transpose(-2, -1)
-    raw = (qr @ (kr * scale) if low else (qr * scale) @ kr).reshape(h, nq, nk)
+    if dtype == torch.float32:
+        # Both FA3 kernels use 128-wide QK reduction tiles and scale the
+        # accumulated scores before softmax. Keep the tail in FP32 as well.
+        raw = sum(a @ b for a, b in zip(qr.split(128, -1), kr.split(128, -2))) * scale
+    elif dtype == torch.float64:
+        raw = (qr * scale) @ kr
+    else:
+        raw = qr @ (kr * scale)
+    raw = raw.reshape(h, nq, nk)
     score = torch.tanh(raw / s["softcap"]) * s["softcap"] if s["softcap"] else raw
     row = torch.arange(nq)[:, None]
     col = torch.arange(nk)[None, :]
@@ -60,12 +60,45 @@ def _attention_parts(q, k, v, s, slopes, drop_mask, low):
     empty = ~valid.any(-1)
     masked = score.masked_fill(~valid[None], float("-inf"))
     safe = masked.masked_fill(empty[None, :, None], 0)
-    p = safe.softmax(-1).masked_fill(empty[None, :, None], 0).to(dtype)
+    return safe, empty, raw
+
+
+def _attention_parts(q, k, v, s, slopes, drop_mask, low, *, kv_tile=None, append_start=0, cuts=()):
+    nq, h, d = q.shape
+    nk, hk, _ = k.shape
+    dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[s["dtype"]] if low else torch.float64
+    if nq == 0 or nk == 0:
+        z = (q.sum() + k.sum() + v.sum()) * 0
+        out = torch.zeros((nq, h, d), dtype=dtype) + z
+        p = torch.zeros((h, nq, nk), dtype=dtype)
+        return (
+            out,
+            torch.full((h, nq), float("inf"), dtype=torch.float32 if low else torch.float64),
+            p,
+            p,
+        )
+    if kv_tile is not None:
+        safe, empty, raw = _masked_scores(q, k, s, slopes, torch.float32)
+        out = _online_output(safe, v, dtype, kv_tile, append_start, cuts)
+        out.masked_fill_(empty[:, None, None], 0)
+        # Keep the existing low LSE benchmark and analytic backward
+        # probabilities independent of the forward weight rounding.
+        if s["return_aux"]:
+            safe, empty, _ = _masked_scores(q, k, s, slopes, dtype)
+        lse = torch.logsumexp(safe.float(), -1).masked_fill(empty[None], float("inf"))
+        if not s["backward"]:
+            return out, lse, None, None
+        safe, empty, raw = _masked_scores(q, k, s, slopes, torch.float64)
+        p = safe.softmax(-1).masked_fill(empty[None, :, None], 0)
+        return out, lse, p, raw
+    safe, empty, raw = _masked_scores(q, k, s, slopes, dtype)
+    p = safe.softmax(-1).masked_fill(empty[None, :, None], 0)
+    pd = p if drop_mask is None else p * drop_mask.to(dtype) / (1 - s["dropout_p"])
+    values = v.to(dtype).transpose(0, 1).unsqueeze(1)
+    out = (pd.reshape(hk, h // hk, nq, nk) @ values).reshape(h, nq, d).transpose(0, 1)
     lse = torch.logsumexp(safe if not low else safe.float(), -1).masked_fill(
         empty[None], float("inf")
     )
-    pd = p if drop_mask is None else p * drop_mask.to(dtype) / (1 - s["dropout_p"])
-    out = (pd.reshape(hk, group, nq, nk) @ v.unsqueeze(1)).reshape(h, nq, d).transpose(0, 1)
     return out, lse, p, raw
 
 
@@ -73,28 +106,96 @@ def attention(q, k, v, spec, slopes=None, drop_mask=None, low_precision=False):
     return _attention_parts(q, k, v, spec, slopes, drop_mask, low_precision)[:2]
 
 
-def _saved_output_950(p, v, dtype):
-    """Model the saved training output from CPU probabilities, with 128-key KV tiles."""
-    heads, nq, _ = p.shape
+def _explicit_kv_cuts(s, lengths, tile_size, cores, is_950):
+    """Model explicit splits when one partition per core fits the FA3 schedule.
+
+    Auto scheduling and oversubscribed launches can assign different boundaries
+    per head. Use the device's ordinary serial tile order for those references.
+    """
+    count = s["num_splits"]
+    if count <= 1 or not cores or s["append"] or max(lengths, default=0) < 1024:
+        return None
+    # ATK requests explicit splits only for paged TND decode without a local window.
+    q = s["sq"]
+    group = s["heads"] // s["kv_heads"]
+    if not 0 < q <= 16 or q * group > 128:
+        return None
+    tiles = [math.ceil(n / tile_size) for n in lengths]
+    heads = min(group, 128 // q // 2 * 2)
+    if is_950:
+        # fa950_fd::Build / Schedule partitions a nonempty tile grid proportionally.
+        if not all(tiles):
+            return None
+        if q > 1 and heads > 2:
+            heads = heads // 2 * 2
+        cuts = [
+            [t * i // min(t, count) * tile_size for i in range(1, min(t, count))] for t in tiles
+        ]
+        capacity = min(cores, 32)
+    else:
+        # 910 fa_split::splitBN2S1GS2 uses fixed-width groups of KV stacks.
+        tasks = s["batch"] * s["kv_heads"]
+        if tasks > (0.8 if max(lengths) >= cores * 512 else 0.4) * cores:
+            return None
+        cuts = [
+            list(range(step * tile_size, n, step * tile_size)) if step else []
+            for n, step in zip(lengths, (math.ceil(t / count) for t in tiles))
+        ]
+        capacity = min(cores, 25)
+    tasks_per_batch = s["kv_heads"] * math.ceil(group / heads)
+    segments = sum(len(c) + 1 for n, c in zip(lengths, cuts) if n)
+    return cuts if tasks_per_batch * segments <= capacity else None
+
+
+def _online_output(scores, v, dtype, tile_size, append_start, cuts):
+    """Model the online PV accumulation without using measured NPU outputs."""
+    heads, nq, nk = scores.shape
     _, hk, dim = v.shape
-    prob = p.unflatten(0, (hk, heads // hk))
+    scores = scores.unflatten(0, (hk, heads // hk))
     values = v.float().transpose(0, 1).unsqueeze(1)
-    peak = prob.new_zeros((*prob.shape[:-1], 1))
-    total = peak.float()
-    acc = total.new_zeros((*prob.shape[:-1], dim))
-    for block, tile in zip(prob.split(128, -1), values.split(128, -2)):
-        # Dividing P by its running maximum recovers exp(score - running_max)
-        # without importing an operator or consuming the measured NPU output.
+    if not cuts:
+        return (
+            _online_pv(scores, values, dtype, tile_size, append_start)
+            .reshape(heads, nq, dim)
+            .transpose(0, 1)
+            .to(dtype)
+        )
+
+    # A split starts a fresh running maximum. Combine partial outputs using
+    # their FP32 softmax masses before the single final cast.
+    peak = scores.amax(-1, keepdim=True)
+    numerator = scores.new_zeros((*scores.shape[:-1], dim))
+    total = torch.zeros_like(peak)
+    for start, end in zip([0, *cuts], [*cuts, nk]):
+        part = scores[..., start:end]
+        weight = (part - peak).exp().sum(-1, keepdim=True)
+        partial = _online_pv(part, values[..., start:end, :], dtype, tile_size, 0)
+        numerator += weight * partial
+        total += weight
+    out = numerator / total.masked_fill(total == 0, 1)
+    return out.reshape(heads, nq, dim).transpose(0, 1).to(dtype)
+
+
+def _online_pv(scores, values, dtype, tile_size, append_start):
+    nk = scores.size(-1)
+    total = scores.new_zeros((*scores.shape[:-1], 1))
+    peak = torch.full_like(total, float("-inf"))
+    acc = scores.new_zeros((*scores.shape[:-1], values.size(-1)))
+    # 910 issues old and appended KV as separate sequences of tiles.
+    # Keep the running softmax state across their boundary.
+    starts = [*range(0, append_start, tile_size), *range(append_start, nk, tile_size)]
+    for start, end in zip(starts, starts[1:] + [nk]):
+        block = scores[..., start:end]
         new_peak = torch.maximum(peak, block.amax(-1, keepdim=True))
-        divisor = new_peak.masked_fill(new_peak == 0, 1)
-        rescale = (peak / divisor).float()
-        weights = (block / divisor).float()
-        # Only the PV matmul rounds the weights. The denominator uses FP32.
-        acc = acc * rescale + weights.to(dtype).float() @ tile
+        # A window may mask all leading tiles. Avoid -inf - (-inf).
+        shift = new_peak.masked_fill(new_peak == -torch.inf, 0)
+        rescale = (peak - shift).exp()
+        weights = (block - shift).exp()
+        # Only PV rounds the weights. The denominator stays in FP32.
+        acc = acc * rescale + weights.to(dtype).float() @ values[..., start:end, :]
         total = total * rescale + weights.sum(-1, keepdim=True)
         peak = new_peak
-    saved = acc / total.masked_fill(total == 0, 1)
-    return saved.reshape(heads, nq, dim).transpose(0, 1).to(dtype)
+    return acc / total.masked_fill(total == 0, 1)
 
 
 def _backward(q, k, v, dout, p, raw, s, drop_mask, low, out=None, *, post_scale=False):
@@ -189,8 +290,20 @@ def compute_reference(context, low_precision=False):
     gradients = [torch.zeros_like(x) for x in leaves] if s["backward"] else None
     outputs = []
     lses = []
+    # The NPU runner records both architectures explicitly. Older input
+    # archives without a device tag retain their original CPU reference.
+    is_950 = context.get("fa3_950")
+    # FA3 uses 128-key tiles on 950 and 512-key stacks on 910.
+    online = low_precision and is_950 is not None and context.get("drop_mask") is None
+    kv_tile = (128 if is_950 else 512) if online else None
+    lengths = effective_k_lengths(s)
+    cuts = (
+        _explicit_kv_cuts(s, lengths, kv_tile, context.get("cube_cores"), is_950)
+        if online
+        else None
+    )
     qi = ki = 0
-    for b, (allocated_q, allocated_k) in enumerate(zip(s["q_lengths"], effective_k_lengths(s))):
+    for b, (allocated_q, allocated_k) in enumerate(zip(s["q_lengths"], lengths)):
         nq = allocated_q if s.get("seqused_q") is None else s["seqused_q"][b]
         nk = allocated_k if s.get("seqused_k") is None else s["seqused_k"][b]
         if s["api"] == "varlen":
@@ -215,7 +328,18 @@ def compute_reference(context, low_precision=False):
         mask = context.get("drop_mask")
         if mask is not None:
             mask = mask[b, :, :nq, :nk]
-        out, lse, p, raw = _attention_parts(qb, kb, vb, s, slopes, mask, low_precision)
+        out, lse, p, raw = _attention_parts(
+            qb,
+            kb,
+            vb,
+            s,
+            slopes,
+            mask,
+            low_precision,
+            kv_tile=kv_tile,
+            append_start=s["old_lengths"][b] if s["append"] else 0,
+            cuts=cuts[b] if cuts else (),
+        )
         if s["api"] == "varlen" and nq < allocated_q:
             out = torch.cat((out, out.new_zeros((allocated_q - nq, *out.shape[1:]))))
             lse = torch.cat(
@@ -224,15 +348,10 @@ def compute_reference(context, low_precision=False):
         outputs.append(out)
         lses.append(lse)
         if s["backward"]:
-            # 950 rounds unnormalized weights before PV even without softcap.
-            # Reconstruct the saved output for delta from CPU probabilities.
-            model_950 = low_precision and context.get("fa3_950", False) and mask is None
-            if low_precision:
+            # Use the same rounded forward output for the backward delta.
+            out_delta = out
+            if low_precision and not online:
                 out_delta, _, p, raw = _attention_parts(qb, kb, vb, s, slopes, mask, False)
-                if model_950 and nk:
-                    out_delta = _saved_output_950(p, vb, out_dtype)
-            else:
-                out_delta = out
             do = context["dout"][qi : qi + nq] if s["api"] == "varlen" else context["dout"][b]
             dq, dk, dv = _backward(
                 qb,
@@ -245,7 +364,7 @@ def compute_reference(context, low_precision=False):
                 mask,
                 low_precision,
                 out_delta[:nq],
-                post_scale=model_950,
+                post_scale=online and is_950,
             )
             if s["api"] == "varlen":
                 gradients[0][qi : qi + nq] = dq
